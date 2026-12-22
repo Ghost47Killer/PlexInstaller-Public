@@ -8,6 +8,7 @@ A one-time installer for native Plex Media Server on Debian with optional NAS re
 
 Run this command from a normal sudo-enabled user (not a root login) on a disposable Debian VM. The script installs dependencies first and verifies the downloaded installer.
 
+<!-- Keep this installer command identical to docs/INSTALLATION.md. -->
 ```bash
 (
   set -e
