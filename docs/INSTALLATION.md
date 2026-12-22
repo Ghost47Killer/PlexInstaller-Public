@@ -15,7 +15,30 @@ The account name should not be `root`. If `sudo -v` fails, grant your administra
 
 ## Install or manage your existing installation
 
-From your normal sudo-enabled user on a disposable Debian VM, run the [installation command on the main page](../README.md#install). It installs download dependencies first and verifies the exact bootstrap before executing it.
+From your normal sudo-enabled user on a disposable Debian VM, copy and run the whole command below. It installs download dependencies first and verifies the exact bootstrap before executing it.
+
+<!-- Keep this installer command identical to README.md. -->
+```bash
+(
+  set -e
+  if [ "$(id -u)" -eq 0 ]; then
+    echo 'Sign in as a normal sudo-enabled user instead of root.' >&2
+    exit 1
+  fi
+  sudo -v
+  if ! command -v curl >/dev/null || [ "$(dpkg-query -W -f='${db:Status-Status}' ca-certificates 2>/dev/null || true)" != installed ]; then
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends ca-certificates curl
+  fi
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/bb00656291af5a2edb4fe118715003fd4f8f52cc/install-online.sh \
+    -o "$work/install-online.sh"
+  printf '%s  %s\n' '77c0f330d1ac21edcc6050a2d703277bf19a29e8044643677ee752dd17f7e091' "$work/install-online.sh" | sha256sum -c -
+  sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
+)
+```
 
 On a clean VM, the script installs dependencies, verifies the Plex APT signing key, installs Plex and creates the NAS manager.
 
@@ -25,7 +48,7 @@ At the NAS wizard, supply the storage address and credentials or enter **S** to 
 
 ## Existing installation
 
-Run the same command from the main page again. The installer detects its managed configuration, performs a read-only health check grouped into Plex/system, NAS/recovery, firewall, and overall status, then offers:
+Run the same installer command above again. The installer detects its managed configuration, performs a read-only health check grouped into Plex/system, NAS/recovery, firewall, and overall status, then offers:
 
 1. **Update / Repair:** the health check selects the appropriate operation automatically. Healthy components are updated; missing known dependencies, Plex package/executable, installer-managed services and signing key, and existing firewall manager components are restored while preserving saved settings. Services may restart. A change report lists restored, updated, unchanged and preserved items; health is rechecked afterward. Unsafe or unknown files require manual review. Routine Plex package updates use [APT](MAINTENANCE.md).
 2. **Reconfigure:** view saved NAS settings and current mount/recovery status (never the password), or view current live firewall access, then choose whether to modify each (both default Yes when prompted), without reinstalling Plex.
