@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/841e7a1348643349afd702064e262143ce12005d/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/2e8d04a705b4ca2e7a6d06d835e40922757aac48/firewall.sh'
-FIREWALL_SHA256='34adb05dabe8491ede956051f65e8f30304c04a8202323cb8b9a3ef929d48cb4'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/0896e60ee503b04fc930cdf2f410643489ead959/firewall.sh'
+FIREWALL_SHA256='10dc1445d5965e17eb2a89b03805425ccec586dfdc0920ede9ad7d0565e746ca'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
 INSTALL_SHA256='d73cc31e280accd26aa53c899005f3112e3b935c78c2f1bfcee69a88ee5431cd'
@@ -175,7 +175,7 @@ download_and_run() (
     (( rc == 0 )) || return "$rc"
     if [[ "$mode" == --uninstall ]]; then
         if ! firewall_present; then return 0; fi
-        select_firewall 'Remove the managed firewall too (stops its inbound filtering)? [y/N] '
+        select_firewall 'Remove the managed firewall too (stops its inbound filtering)? [y/N] ' no
         firewall_action=(uninstall)
     elif [[ "$mode" == --repair ]]; then
         if firewall_footprint && [[ "$FIREWALL_CHOICE" != no ]]; then
@@ -192,9 +192,9 @@ download_and_run() (
         echo
         echo 'Plex setup complete. Optional firewall setup follows.'
         if [[ "$mode" == --reconfigure ]] && firewall_present; then
-            select_firewall 'Reconfigure the existing Plex firewall? [y/N] '
+            select_firewall 'Reconfigure the existing Plex firewall? [Y/n] '
         else
-            select_firewall 'Install and configure the optional Plex firewall? [y/N] '
+            select_firewall 'Install and configure the optional Plex firewall? [Y/n] '
         fi
         firewall_action=(setup)
     fi
@@ -213,14 +213,18 @@ download_and_run() (
 
 online_interactive() { [[ -t 0 && -t 1 ]]; }
 select_firewall() {
-    local answer prompt="${1:-Install and configure the optional Plex firewall? [y/N] }"
+    local answer prompt="${1:-Install and configure the optional Plex firewall? [Y/n] }" default="${2:-yes}"
     case "$FIREWALL_CHOICE" in
         yes) WITH_FIREWALL=1;;
         no) WITH_FIREWALL=0;;
         ask)
             WITH_FIREWALL=0
-            if online_interactive && read -r -p "$prompt" answer &&
-                [[ "$answer" == y || "$answer" == Y ]]; then WITH_FIREWALL=1; fi
+            if online_interactive && read -r -p "$prompt" answer; then
+                case "${answer,,}" in
+                    y|yes) WITH_FIREWALL=1;;
+                    '') if [[ "$default" == yes ]]; then WITH_FIREWALL=1; fi;;
+                esac
+            fi
             ;;
     esac
 }
