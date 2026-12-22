@@ -206,6 +206,34 @@ END {
     echo
 }
 
+show_install_complete() {
+    local ssh_server= address
+    local -a addresses=()
+    # Prefer the VM address used by the current SSH session when it still
+    # belongs to a live IPv4 interface; otherwise list the detected addresses.
+    read -r _ _ ssh_server _ <<< "${SSH_CONNECTION:-}"
+    mapfile -t addresses < <(ip -o -4 addr show up scope global 2>/dev/null |
+        awk '$3=="inet" {split($4,a,"/"); if (a[1] ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && !seen[a[1]]++) print a[1]}' || true)
+    printf '\n%s\n%s\n' 'INSTALLATION COMPLETE' '=================================================='
+    if systemctl is-active --quiet plexmediaserver.service 2>/dev/null; then
+        status_line OK ' Plex Media Server is running.'
+        echo 'Open Plex in your browser from an allowed client:'
+    else
+        status_line INFO ' Plex is not running yet. If NAS setup was skipped, run sudo plex-nas configure.'
+        echo 'When Plex is running, open:'
+    fi
+    if (( ${#addresses[@]} == 0 )); then
+        echo '  No active IPv4 address detected. Check the VM network configuration.'
+        return 0
+    fi
+    for address in "${addresses[@]}"; do
+        if [[ "$address" == "$ssh_server" ]]; then printf '  http://%s:32400/web/\n' "$address"; break; fi
+    done
+    for address in "${addresses[@]}"; do
+        if [[ "$address" != "$ssh_server" ]]; then printf '  http://%s:32400/web/\n' "$address"; fi
+    done
+}
+
 download_and_run() (
     set -euo pipefail
     local work mode="${1:---install}" rc
@@ -262,7 +290,8 @@ download_and_run() (
             return 1
         fi
     fi
-    if [[ "$mode" == --repair || "$mode" == --upgrade ]]; then installation_health; fi
+    if [[ "$mode" == --repair || "$mode" == --upgrade ]]; then installation_health
+    elif [[ "$mode" == --install ]]; then show_install_complete; fi
 )
 
 online_interactive() { [[ -t 0 && -t 1 ]]; }
