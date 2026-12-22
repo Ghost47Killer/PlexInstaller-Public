@@ -25,13 +25,14 @@ At the NAS wizard, supply the storage address and credentials or enter **S** to 
 
 ## Existing installation
 
-Run the same command from the main page again. The installer detects its managed configuration and offers:
+Run the same command from the main page again. The installer detects its managed configuration, performs a read-only installation health check, and offers:
 
 1. **Update:** refresh the installer-managed NAS services and existing firewall manager without changing saved configuration or active firewall rules. The Plex package itself uses [APT updates](MAINTENANCE.md).
 2. **Reconfigure:** choose NAS storage and/or firewall configuration separately, without reinstalling Plex.
-3. **Uninstall:** stop Plex and managed recovery, remove the Plex package without purging, remove managed NAS files, and optionally remove the managed firewall. A private backup of managed settings is retained. Back up your Plex library before proceeding; NAS media is never removed. Confirm by typing `UNINSTALL`.
+3. **Uninstall Plex:** stop Plex and managed recovery, disconnect the SMB mount, remove the Plex package without purging, remove managed local NAS configuration and services, and optionally remove the managed firewall. The local Plex library database is retained; the remote NAS is not modified. Back up your library before proceeding. Confirm by typing `UNINSTALL`.
+4. **Repair:** restore missing dependencies, Plex package/executable, installer-managed services and signing key, and existing firewall manager components while preserving saved settings. Services may restart. Rechecks health afterwards. If configuration is lost or unknown files would be overwritten, Repair is unavailable until manual review.
 0. **Exit:** make no changes.
 
-Unmanaged Plex installations or incomplete managed files are not automatically replaced or removed. Review them separately.
+Unmanaged Plex installations are not automatically replaced or removed. The health check distinguishes missing components ([REPAIR]) from unsafe paths or missing configuration ([REVIEW]). Use Repair for missing components; restore lost settings from a trusted backup first. The check does not mount storage, test playback, or activate firewall rules.
 
 [Back to documentation home](../README.md)
