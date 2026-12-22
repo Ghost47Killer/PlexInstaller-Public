@@ -33,9 +33,9 @@ From your normal sudo-enabled user on a disposable Debian VM, copy and run the w
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/ba7c6ed893ac9a583a8f3681171c1037e20f969b/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/066fb3bbcc7ca08a23d736a3dae5d15683e4cac4/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' 'd00a1d4a03c9d414b9a6739c25cd67311616d4e1c4f59da63f2e5caeefed4e7d' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' 'ca999a17a1d9c034af62e2c466941a4ec20272095325cb290f95d4ace86a5a4e' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
