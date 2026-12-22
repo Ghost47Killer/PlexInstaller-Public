@@ -25,6 +25,7 @@ UNITS=(plex-nas.timer plex-nas.service plexmediaserver.service)
 declare -A WAS_ACTIVE WAS_ENABLED
 BACKUP= STAGE= TRANSACTION=0 COMMITTED=0 REPAIR_MOUNT_CREATED=0
 MODE=auto CONFIGURE=1
+REPAIRED_PACKAGES=() REINSTALLED_PACKAGES=() PLEX_PACKAGE_ACTION=unchanged
 MOUNT_EXISTED=no MOUNT_MODE= MOUNT_OWNER=
 
 fail() { echo "ERROR: $*" >&2; return 1; }
@@ -315,8 +316,8 @@ install_dependencies() {
         done
         if (( ${#missing[@]} || ${#damaged[@]} )); then
             apt-get update
-            if (( ${#missing[@]} )); then apt-get install -y "${missing[@]}"; fi
-            if (( ${#damaged[@]} )); then apt-get install -y --reinstall "${damaged[@]}"; fi
+            if (( ${#missing[@]} )); then apt-get install -y "${missing[@]}"; REPAIRED_PACKAGES=("${missing[@]}"); fi
+            if (( ${#damaged[@]} )); then apt-get install -y --reinstall "${damaged[@]}"; REINSTALLED_PACKAGES=("${damaged[@]}"); fi
         fi
     else
         apt-get update
@@ -345,8 +346,8 @@ install_dependencies() {
         publish_file "$STAGE/install-guard" "$INSTALL_GUARD" 644
         GUARD_CREATED=1
         systemctl daemon-reload
-        if package_installed; then apt-get install -y --reinstall plexmediaserver
-        else apt-get install -y plexmediaserver; fi
+        if package_installed; then apt-get install -y --reinstall plexmediaserver; PLEX_PACKAGE_ACTION=reinstalled
+        else apt-get install -y plexmediaserver; PLEX_PACKAGE_ACTION=restored; fi
         if systemctl is-active --quiet plexmediaserver.service; then
             systemctl stop plexmediaserver.service
             fail "Plex started despite its installation guard; installation stopped."; return 1
@@ -1632,6 +1633,48 @@ uninstall_managed() {
     echo "Plex library data and NAS media were not deliberately deleted; shared dependencies were retained."
 }
 
+report_file_change() {
+    local label="$1" path="$2"
+    if [[ ! -f "$BASE$path" ]]; then
+        printf '  [REVIEW]   %s still missing\n' "$label"
+    elif [[ ! -f "$BACKUP/files$path" ]]; then
+        printf '  [RESTORED] %s\n' "$label"
+    elif cmp -s "$BASE$path" "$BACKUP/files$path"; then
+        printf '  [UNCHANGED] %s\n' "$label"
+    else
+        printf '  [UPDATED]  %s\n' "$label"
+    fi
+}
+report_managed_changes() {
+    local pkg enabled
+    printf '\n%s\n%s\n' 'UPDATE / REPAIR CHANGE REPORT' '=================================================='
+    case "$PLEX_PACKAGE_ACTION" in
+        restored) echo '  [RESTORED] Plex Media Server package';;
+        reinstalled) echo '  [RESTORED] Plex Media Server package files (reinstalled)';;
+        *) echo '  [UNCHANGED] Plex Media Server package';;
+    esac
+    for pkg in "${REPAIRED_PACKAGES[@]}"; do printf '  [RESTORED] Dependency: %s\n' "$pkg"; done
+    for pkg in "${REINSTALLED_PACKAGES[@]}"; do printf '  [RESTORED] Dependency files: %s (reinstalled)\n' "$pkg"; done
+    if (( ${#REPAIRED_PACKAGES[@]} == 0 && ${#REINSTALLED_PACKAGES[@]} == 0 )); then echo '  [UNCHANGED] Required Debian dependencies'; fi
+    report_file_change 'Plex update repository' /etc/apt/sources.list.d/plex.list
+    report_file_change 'Plex signing key' /etc/apt/keyrings/plexmediaserver.v2.gpg
+    report_file_change 'NAS management command' "$MANAGER"
+    report_file_change 'NAS recovery service' /etc/systemd/system/plex-nas.service
+    report_file_change 'NAS recovery timer' /etc/systemd/system/plex-nas.timer
+    report_file_change 'Plex startup protection' /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf
+    if cmp -s "$BASE$CONF" "$BACKUP/files$CONF"; then echo '  [PRESERVED] NAS settings (unchanged)'
+    else echo '  [REVIEW] NAS settings differ from the saved backup' >&2; return 1; fi
+    if (( REPAIR_MOUNT_CREATED )); then echo '  [RESTORED] NAS mount directory'; else echo '  [PRESERVED] NAS mount directory'; fi
+    enabled=$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")
+    if [[ "$enabled" == yes ]] && systemctl is-active --quiet plex-nas.timer; then
+        if [[ "${WAS_ACTIVE[plex-nas.timer]}" == yes ]]; then echo '  [UNCHANGED] Automatic recovery active'
+        else echo '  [RESTORED] Automatic recovery active'; fi
+    elif [[ "$enabled" == no ]]; then echo '  [PRESERVED] NAS recovery disabled by settings'
+    else echo '  [REVIEW] NAS recovery not active'; fi
+    echo '  [PRESERVED] Plex library data and media'
+    echo "  Managed file backup: $BACKUP"
+}
+
 main() {
     while (( $# )); do
         case "$1" in
@@ -1703,6 +1746,7 @@ main() {
     backup_state
     TRANSACTION=1
     apply_managed
+    if [[ "$MODE" == upgrade || "$MODE" == repair ]]; then report_managed_changes; fi
     COMMITTED=1
     flock -u 9
     exec 9>&-
