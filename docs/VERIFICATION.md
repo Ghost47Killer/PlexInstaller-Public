@@ -16,6 +16,10 @@ The installer and generated manager parse as Bash. A non-root, disposable Linux 
 
 Run `bash tests/run.sh` from the repository root to reproduce. The fake package manager does not prove the real Plex APT endpoint or installation. The tests do not start actual systemd services, mount CIFS, or establish live playback.
 
+- Existing-installation menu routes Update, Reconfigure, Uninstall and Exit; incomplete or unmanaged installs are refused. Updating the firewall preserves configuration and active rules.
+- Simulated uninstall removes only managed files and the Plex package, preserves library and media fixtures and backups, refuses a foreign or busy NAS mount and unrelated package removals, and preserves managed files on a failed package removal.
+- Mocked firewall uninstall preserves unrelated files/rules and backs up its managed files.
+
 ## Debian installation finding
 
 A real Debian installation successfully downloaded and verified PlexInstaller, installed the dependencies, verified the Plex APT repository, and downloaded Plex Media Server 1.43.6.11212. The vendor's pre-install check rejected the temporary full-service systemd mask and the installer reported successful managed-file rollback. The candidate now uses a transient systemd condition drop-in rather than a full-service mask. The regression fixture now models the vendor's full-override rejection, confirms the guard exists during simulated package install, and exercises rollback on both package-install and later failures. All local tests passed; the corrected fresh installation was reported working; NAS and firewall acceptance are still pending.
@@ -30,6 +34,8 @@ Use a disposable Debian systemd VM and an isolated SMB share (not production).
 4. Reboot the VM with storage online and offline. Check recovery after storage returns. Confirm startup never accepts the wrong share or mount permissions.
 5. Snapshot a v1.3 installation with a test library and saved config, then upgrade directly to v1.5. Verify config hash, Plex library/settings, unchanged Plex package version, existing service state, and playback. Simulate an interruption at managed-file replacement and verify rollback; do not expose configuration backups or their credentials.
 6. Perform a normal official APT package update on the isolated VM; confirm the systemd drop-in still gates Plex startup and media is accessible.
+
+7. On the test VM, run the main command again; exercise Update, both Reconfigure choices, cancellation, and Uninstall followed by a fresh install. Verify Plex library data and NAS media remain intact, test firewall retention/removal separately, and confirm a busy mount or unrelated APT dependency blocks removal.
 
 Managed-file/service rollback is attempted on handled errors and INT/TERM. APT packages are not downgraded, and power loss/SIGKILL requires inspection and recovery from the root-only backup or VM snapshot. The installer reports rollback failures rather than claiming success. The NAS wizard runs after the core setup commits, so cancelled or failed initial NAS configuration leaves the manager installed and can be retried.
 
