@@ -92,6 +92,49 @@ assert test "$stops" = "$((old_stops + 1))"
 assert test "$running" = 0
 echo "Recovery policy and mount safety tests passed."
 
+# Test the actual NAS prompt helper on a controlling terminal, not piped input.
+# Password edits must work without showing any portion of the entered text.
+python3 - "$tmp/functions" <<'PY'
+import errno, os, pty, select, sys, time
+source = sys.argv[1]
+for secret in (False, True):
+    for erase in (b"\x08", b"\x7f"):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.environ["TERM"] = "xterm"
+            prompt = "Password: " if secret else "Username: "
+            command = 'id(){ echo 0; }; source "$1"; read_nas_field "$2" VALUE "$3"; [[ "$VALUE" == FixtureName ]] && echo FIELD_ACCEPTED'
+            os.execlp("bash", "bash", "-c", command, "fixture", source, prompt, "secret" if secret else "visible")
+        out = b""
+        sent = False
+        end = time.monotonic() + 5
+        try:
+            while time.monotonic() < end:
+                if not select.select([fd], [], [], .15)[0]:
+                    continue
+                try:
+                    data = os.read(fd, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
+                        break
+                    raise
+                if not data:
+                    break
+                out += data
+                if not sent and (b"Password: " in out or b"Username: " in out):
+                    os.write(fd, b"FixturX" + erase + b"eName\n")
+                    sent = True
+        finally:
+            os.close(fd)
+            try: os.kill(pid, 15)
+            except ProcessLookupError: pass
+            os.waitpid(pid, 0)
+        assert sent and b"FIELD_ACCEPTED" in out, repr(out)
+        if secret:
+            assert b"Fixtur" not in out and b"eName" not in out, repr(out)
+print("PASS: NAS username and masked password accept Backspace and DEL, and preserve case")
+PY
+
 
 # Prove cancellation rolls back via the real signal/EXIT handlers, not a mock
 # rollback routine. All mount, service, and config effects use disposable files.
