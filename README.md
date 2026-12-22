@@ -21,14 +21,14 @@ Run this once from a normal sudo-enabled user (not a root login) on a disposable
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/5630638a21a454b9d39ae2bc556cc32df4469114/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/a096adf827b727730b17217d0428c8029bda9924/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' '6f609c0949ac520096be469b6289628fcc266404c2c2b3db567976ca1f37c765' "$work/install-online.sh" | sha256sum -c -
-  sudo bash "$work/install-online.sh" --install
+  printf '%s  %s\n' '51ec7c2c67f1334fb2d30f84162a330b6cd5b505727918c8c987a99283668763' "$work/install-online.sh" | sha256sum -c -
+  sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh" --install
 )
 ```
 
-NAS configuration can be skipped. Optional firewall setup is offered at the end; choosing Yes opens configuration directly.
+NAS configuration can be skipped. Optional firewall setup is offered at the end; choosing Yes detects your SSH client and active interface networks, then asks which should be allowed.
 
 ## Documentation
 
