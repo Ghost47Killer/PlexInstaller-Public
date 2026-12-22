@@ -57,9 +57,9 @@ test "$WITH_FIREWALL" = 1
 select_firewall <<< n
 test "$WITH_FIREWALL" = 0
 select_firewall <<< ""
-test "$WITH_FIREWALL" = 0
-select_firewall "Remove firewall? [y/N] " no <<< ""
-test "$WITH_FIREWALL" = 0
+test "$WITH_FIREWALL" = 1
+select_firewall "Remove firewall? [Y/n] " yes <<< ""
+test "$WITH_FIREWALL" = 1
 select_firewall </dev/null
 test "$WITH_FIREWALL" = 0
 FIREWALL_CHOICE=yes
@@ -141,10 +141,11 @@ test "$(cat "$FIREWALL_RESULT")" = $'setup\n--no-configure'
 download_and_run --reconfigure <<< $'n\ny'
 test "$(cat "$RESULT_FILE")" = $'--reconfigure\n--no-configure'
 test "$(cat "$FIREWALL_RESULT")" = setup
-download_and_run --reconfigure <<< $'y\nn'
+download_and_run --reconfigure <<< $'\n\n'
 test "$(cat "$RESULT_FILE")" = --reconfigure
+test "$(cat "$FIREWALL_RESULT")" = setup
 rm -f "$FIREWALL_RESULT"
-download_and_run --uninstall <<< y
+download_and_run --uninstall <<< ""
 test "$(cat "$RESULT_FILE")" = --uninstall
 test "$(cat "$FIREWALL_RESULT")" = uninstall
 rm -f "$FIREWALL_RESULT"
