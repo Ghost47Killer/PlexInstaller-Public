@@ -15,27 +15,7 @@ The account name should not be `root`. If `sudo -v` fails, grant your administra
 
 ## One-time installation
 
-From your normal sudo-enabled user on a disposable Debian VM, copy and run this block. It installs download dependencies first and verifies the exact bootstrap before executing it:
-
-```bash
-(
-  set -e
-  if [ "$(id -u)" -eq 0 ]; then
-    echo 'Sign in as a normal sudo-enabled user instead of root.' >&2
-    exit 1
-  fi
-  sudo -v
-  sudo apt-get update
-  sudo apt-get install -y --no-install-recommends ca-certificates curl
-  work=$(mktemp -d)
-  trap 'rm -rf -- "$work"' EXIT
-  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/ceef8ac541bc07b9e930524c15770b04c0c61351/install-online.sh \
-    -o "$work/install-online.sh"
-  printf '%s  %s\n' '0297393a5f70bf7b30c0732f1f551239294ec5cf1ef4d4ca7eae887107d7de93' "$work/install-online.sh" | sha256sum -c -
-  sudo bash "$work/install-online.sh" --install
-)
-```
+From your normal sudo-enabled user on a disposable Debian VM, run the [one-time installation command on the main page](../README.md#install). It installs download dependencies first and verifies the exact bootstrap before executing it.
 
 The script installs dependencies, verifies the Plex APT signing key, installs Plex and creates the NAS manager.
 
