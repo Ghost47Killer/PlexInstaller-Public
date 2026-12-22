@@ -907,11 +907,11 @@ prompt_address() {
 
 retry_or_skip_nas() {
     local choice
-    while read -r -p 'Retry or skip NAS setup? [R/S]: ' choice; do
+    while read -r -p 'Retry NAS setup? [Y/n]: ' choice; do
         case "${choice,,}" in
-            r|retry) return 0 ;;
-            s|skip) return 1 ;;
-            *) echo "Choose R to retry or S to skip." ;;
+            ''|y|yes) return 0 ;;
+            n|no) return 1 ;;
+            *) echo "Please enter Y or N." ;;
         esac
     done
     return 1
@@ -937,7 +937,7 @@ configure_storage_wizard() {
     echo "=========================================="
     echo "       STORAGE CONFIGURATION"
     echo "=========================================="
-    echo "After a failed authentication or mount, choose Retry or Skip."
+    echo "After a failed authentication or mount, choose Yes to retry or No to skip."
     echo "Enter S to skip storage configuration, or Ctrl+C to cancel."
     echo "Current NAS settings stay in place until the new settings are ready."
     echo
