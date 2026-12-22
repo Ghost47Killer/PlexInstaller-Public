@@ -47,6 +47,7 @@ Plex firewall manager
   sudo plex-firewall preview             Validate and display the rules
   sudo plex-firewall apply               Apply with timed rollback and confirmation
   sudo plex-firewall status              Display active managed rules
+  sudo plex-firewall recover             Restore an interrupted firewall transaction
   sudo plex-firewall disable             Disable only the managed firewall
   Configuration: /etc/plex-firewall.conf
 HELP
@@ -77,7 +78,7 @@ safe_config() {
     [[ -z "$(find "$CONF" -maxdepth 0 -perm /022 -print)" ]] || { die "$CONF must not be writable by other users."; return 1; }
 }
 render_rules() {
-    python3 - "$1" "${SSH_CONNECTION:-}" <<'PY'
+    python3 - "$1" "${SSH_CONNECTION:-}" "${2:-render}" <<'PY'
 import ipaddress, sys
 from pathlib import Path
 try:
@@ -118,12 +119,15 @@ try:
     plex += shared
     if port:
         ssh += shared
-    if not plex:
+    empty_standard = not (plex or ssh)
+    if not plex and not (sys.argv[3] == "validate" and empty_standard):
         raise ValueError("Add at least one ALLOW or PLEX_ALLOW address or CIDR")
-    if port and not ssh:
+    if port and not ssh and not (sys.argv[3] == "validate" and empty_standard):
         raise ValueError("Add ALLOW or SSH_ALLOW addresses, or set SSH_PORT=0 for console-only use")
     if port == 32400:
         raise ValueError("The SSH port must differ from the Plex port")
+    if sys.argv[3] == "validate":
+        sys.exit(0)
     if sys.argv[2]:
         fields = sys.argv[2].split()
         if len(fields) != 4:
@@ -519,24 +523,39 @@ retry_firewall_choice() {
     return 1
 }
 apply_once() {
-    # Run in a separate shell to preserve fail-fast behavior when status is
-    # captured. A rollback failure must never be treated as a safe retry.
-    bash "${BASH_SOURCE[0]}" apply-once
+    # Run in a separate shell to preserve fail-fast behavior when status is captured.
+    bash "${BASH_SOURCE[0]}" apply-once "$@"
 }
 apply_with_retry() {
-    local mode="$1" rc
+    local mode="$1" rc proposal="${2:-}" baseline="${3:-}"
     while true; do
-        if apply_once; then return 0; else rc=$?; fi
+        if apply_once "$proposal" "$baseline"; then return 0; else rc=$?; fi
         (( rc == 4 )) || return "$rc"
         if ! retry_firewall_choice; then
             echo "Firewall setup skipped. Previous live rules remain in place."
             return 3
         fi
-        if [[ "$mode" == configure ]]; then prepare_allowlist replace || return $?; fi
+        if [[ "$mode" == configure ]]; then
+            cp -p "$CONF" "$baseline" || return 1
+            cp -p "$baseline" "$proposal" || return 1
+            ( CONF="$proposal"; prepare_allowlist replace ) || return $?
+        fi
     done
 }
-configure_rules() {
-    local mode=append
+configure_rules() (
+    local mode=append stage
+    require_host
+    safe_config
+    [[ -d "$DIR" && ! -L "$DIR" ]] || { die "Run firewall.sh setup first."; return 1; }
+    # Recover any interrupted transaction before showing the saved/active state.
+    (
+        exec 9>"$UNINSTALL_LOCK"
+        flock -n 9 || { die "Another firewall change is running."; return 1; }
+        recover_transaction
+    )
+    # A guided proposal is never written to the confirmed configuration before KEEP.
+    stage=$(mktemp -d "$DIR/.firewall-proposal-XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
     if [[ "${1:-}" == --reviewed ]]; then
         mode=replace
     elif [[ "${1:-}" == --review || -f "$RULES" ]]; then
@@ -544,16 +563,21 @@ configure_rules() {
         confirm_modify_firewall || { echo "Firewall rules unchanged."; return 3; }
         mode=replace
     fi
-    prepare_allowlist "$mode"
-    apply_with_retry configure
-}
-edit_config() {
+    cp -p "$CONF" "$stage/baseline"
+    cp -p "$stage/baseline" "$stage/proposal"
+    ( CONF="$stage/proposal"; prepare_allowlist "$mode" ) || return $?
+    apply_with_retry configure "$stage/proposal" "$stage/baseline"
+)
+edit_config() (
     require_host
     safe_config
     interactive_session || { die "Editing requires an interactive terminal."; return 1; }
+    exec 9>"$UNINSTALL_LOCK"
+    flock -n 9 || { die "Another firewall change is running."; return 1; }
+    recover_transaction || return $?
     nano "$CONF"
     safe_config
-}
+)
 configure_after_setup() {
     if interactive_session; then
         echo "Opening firewall allowlist configuration."
@@ -565,15 +589,18 @@ configure_after_setup() {
         case "$rc" in
             0) echo "Firewall configuration finished.";;
             3) echo "Firewall configuration skipped; previous live rules retained.";;
-            *) echo "Firewall configuration did not complete. Review the output; configure later: sudo plex-firewall configure";;
+            *) echo "Firewall configuration did not complete. Review the output; configure later: sudo plex-firewall configure" >&2; return "$rc";;
         esac
     else
         echo "Configure later: sudo plex-firewall configure"
     fi
 }
 
-setup() {
+setup() (
     require_host
+    exec 9>"$UNINSTALL_LOCK"
+    flock -n 9 || { die "Another firewall change is running."; return 1; }
+    recover_transaction
     local manager_result=RESTORED unit_result=RESTORED config_result=CREATED
     if [[ "${1:-}" == --reconfigure ]]; then
         interactive_session || { echo "Interactive reconfiguration skipped."; return 0; }
@@ -640,18 +667,97 @@ UNIT
     fi
     echo "Firewall manager installed; existing rules are unchanged."
     if [[ "${1:-}" == --no-configure ]]; then echo "Advanced controls: sudo plex-firewall edit | preview | apply"; fi
+    flock -u 9
     if [[ "${1:-}" != --no-configure ]]; then configure_after_setup "${1:-}"; fi
-}
+)
 deactivate() {
     [[ -f "$RULES" && -f "$UNIT" ]] || { die "No managed firewall configuration."; return 1; }
     if nft list table inet "$TABLE" >/dev/null 2>&1; then nft delete table inet "$TABLE"; fi
 }
-boot() {
+# Caller holds the change lock. Never discard restoration evidence on failure.
+safe_firewall_directory() {
+    [[ ! -e "$DIR" && ! -L "$DIR" ]] && return 0
+    [[ -d "$DIR" && ! -L "$DIR" && "$(stat -c '%u:%a' -- "$DIR")" == 0:700 ]] ||
+        { die "Unsafe firewall state directory; expected root-owned mode 700: $DIR"; return 1; }
+}
+safe_confirmed_rules() {
+    [[ ! -e "$RULES" && ! -L "$RULES" ]] && return 0
+    [[ -f "$RULES" && ! -L "$RULES" && "$(stat -c '%u:%a' -- "$RULES")" == 0:600 ]] ||
+        { die "Unsafe confirmed firewall rules file: $RULES"; return 1; }
+}
+safe_firewall_journal() {
+    local work="$1" file
+    [[ -d "$work" && ! -L "$work" && "$(stat -c '%u:%a' -- "$work")" == 0:700 ]] || return 1
+    for file in rollback.sh paths timer; do
+        [[ -f "$work/$file" && ! -L "$work/$file" && "$(stat -c '%u:%a' -- "$work/$file")" == 0:600 ]] || return 1
+    done
+    local -a metadata=()
+    mapfile -t metadata < "$work/paths"
+    [[ "${#metadata[@]}" == 5 && "${metadata[0]}" == "$CONF" &&
+       "${metadata[1]}" == "$RULES" && "${metadata[2]}" == "$SERVICE" &&
+       ( "${metadata[3]}" == yes || "${metadata[3]}" == no ) &&
+       ( "${metadata[4]}" == yes || "${metadata[4]}" == no ) ]]
+}
+recover_transaction() {
+    local work="$DIR/.firewall-transaction" timer retired
+    safe_firewall_directory || return 1
+    [[ -e "$work" || -L "$work" ]] || return 0
+    [[ -d "$work" && ! -L "$work" && "$(stat -c '%u:%a' -- "$work")" == 0:700 ]] || { die "Invalid firewall transaction journal: $work"; return 1; }
+    if [[ -e "$work/armed" ]]; then
+        safe_firewall_journal "$work" || { die "Unsafe rollback metadata; restoration evidence retained: $work"; return 1; }
+        if ! bash "$work/rollback.sh" "$work" "${1:-}"; then
+            die "Firewall recovery failed. Restoration evidence retained: $work"
+            return 1
+        fi
+    fi
+    if [[ -e "$work/timer" || -L "$work/timer" ]]; then
+        [[ -f "$work/timer" && ! -L "$work/timer" && "$(stat -c '%u:%a' -- "$work/timer")" == 0:600 ]] || return 1
+        timer=$(cat "$work/timer")
+        [[ "$timer" =~ ^plexinstaller-firewall-rollback-[0-9a-f-]+$ ]] || return 1
+        systemctl stop "$timer.timer" "$timer.service" >/dev/null 2>&1 || true
+    fi
+    # Retire the journal atomically before deleting its evidence, so a crash
+    # during deletion cannot produce an incomplete active journal.
+    retired="$DIR/.firewall-retired-$(cat /proc/sys/kernel/random/uuid)"
+    mv -T "$work" "$retired" || return 1
+    sync -f "$DIR" || return 1
+    rm -rf -- "$retired"
+}
+boot() (
     require_host
+    exec 9>"$UNINSTALL_LOCK"
+    # During enable --now the applying process owns the lock and has already
+    # loaded the temporary table. Do not recover its in-flight transaction.
+    if ! flock -n 9; then
+        nft list table inet "$TABLE" >/dev/null 2>&1
+        return $?
+    fi
+    local work="$DIR/.firewall-transaction" previously_enabled=yes
+    if [[ -e "$work/armed" && ! -e "$work/confirmed" ]]; then
+        # A pending first install may have enabled the service just before a
+        # crash. Restore the prior state; never boot the unconfirmed rules.
+        previously_enabled=$(sed -n '4p' "$work/paths")
+        recover_transaction --boot || return $?
+        [[ "$previously_enabled" == yes ]] || return 0
+    else
+        recover_transaction || return $?
+    fi
+    safe_confirmed_rules || return 1
     [[ -f "$RULES" && ! -L "$RULES" ]] || { die "No confirmed firewall rules."; return 1; }
     check_other_firewall
-    if ! nft list table inet "$TABLE" >/dev/null 2>&1; then nft -f "$RULES"; fi
-}
+    # On a real boot/restart (not enable --now during a locked apply), reload
+    # the confirmed file atomically. Do not mistake an existing drifted table
+    # for the approved persisted policy.
+    local boot_tx
+    boot_tx=$(mktemp "$DIR/.firewall-boot.XXXXXXXX") || return 1
+    trap 'rm -f -- "$boot_tx"' EXIT
+    if nft list table inet "$TABLE" >/dev/null 2>&1; then
+        printf 'delete table inet %s\n' "$TABLE" > "$boot_tx"
+    fi
+    cat "$RULES" >> "$boot_tx"
+    nft --check -f "$boot_tx"
+    nft -f "$boot_tx"
+)
 confirm_firewall_apply() {
     local answer
     read -e -r -p 'Apply these rules with a 120-second rollback timer? [Y/n] ' answer || return 1
@@ -660,14 +766,24 @@ confirm_firewall_apply() {
 apply_rules() (
     require_host
     safe_config
-    [[ -f "$UNIT" && -x "$CMD" && -d "$DIR" ]] || { die "Run firewall.sh setup first."; return 1; }
-    [[ -t 0 && -t 1 ]] || { die "Apply requires an interactive console or SSH session."; return 1; }
-    check_other_firewall
-    exec 9>/run/lock/plexinstaller-firewall.lock
+    [[ -f "$UNIT" && -x "$CMD" && -d "$DIR" && ! -L "$DIR" ]] || { die "Run firewall.sh setup first."; return 1; }
+    interactive_session || { die "Apply requires an interactive console or SSH session."; return 1; }
+    exec 9>"$UNINSTALL_LOCK"
     flock -n 9 || { die "Another firewall change is running."; return 1; }
-    local work timer armed=0 persisted=0 enabled_before=no active_before=no answer read_rc=0 rollback_reason=
-    work=$(mktemp -d /run/plex-firewall-XXXXXXXX)
-    timer="plexinstaller-firewall-rollback-${work##*-}"
+    recover_transaction
+    safe_confirmed_rules
+    check_other_firewall
+    local work="$DIR/.firewall-transaction" timer armed=0 enabled_before=no active_before=no answer read_rc=0 rollback_reason=
+    local proposal="${1:-}" baseline="${2:-}"
+    if [[ -n "$proposal" ]]; then
+        [[ "$proposal" == "$DIR"/.firewall-proposal-*/proposal && "$baseline" == "${proposal%/proposal}/baseline" && -f "$proposal" && ! -L "$proposal" && -f "$baseline" && ! -L "$baseline" ]] ||
+            { die "Invalid guided firewall proposal."; return 1; }
+        cmp -s "$baseline" "$CONF" || { die "Firewall settings changed during review; configure again."; return 1; }
+    fi
+    mkdir -m 700 "$work"
+    timer="plexinstaller-firewall-rollback-$(cat /proc/sys/kernel/random/uuid)"
+    printf '%s
+' "$timer" > "$work/timer"
     if systemctl is-enabled --quiet "$SERVICE"; then enabled_before=yes; fi
     if systemctl is-active --quiet "$SERVICE"; then active_before=yes; fi
     cleanup() {
@@ -675,61 +791,104 @@ apply_rules() (
         trap - EXIT INT TERM
         set +e
         flock -u 8 2>/dev/null || true
-        if (( armed )); then
-            if (( persisted )); then
-                if [[ "$enabled_before" == no ]]; then systemctl disable "$SERVICE" >/dev/null 2>&1; fi
-                if [[ "$active_before" == no ]]; then systemctl stop "$SERVICE" >/dev/null 2>&1; fi
-                if [[ -f "$work/previous-persistent" ]]; then cp -p "$work/previous-persistent" "$RULES" || rc=1; else rm -f "$RULES" || rc=1; fi
-                rm -f "$DIR/.firewall-new"
-            fi
-            if ! bash "$work/rollback.sh" "$work"; then
-                echo "ERROR: Firewall rollback failed. Use the VM console and inspect nft list ruleset." >&2
-                rc=1
-            elif [[ -n "$rollback_reason" ]]; then
-                printf '\n%s\n%s\n' "$rollback_reason" "Previous firewall settings restored. No permanent firewall rules were saved."
-            fi
+        if ! recover_transaction; then
+            echo "ERROR: Firewall rollback failed. Use the VM console; restoration evidence is retained at $work." >&2
+            rc=1
+        elif (( armed )) && [[ -n "$rollback_reason" ]]; then
+            printf '
+%s
+%s
+' "$rollback_reason" "Previous firewall settings restored. No permanent firewall rules were saved."
         fi
-        systemctl stop "$timer.timer" >/dev/null 2>&1 || true
-        systemctl stop "$timer.service" >/dev/null 2>&1 || true
-        rm -rf -- "$work"
         exit "$rc"
     }
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    render_rules "$CONF" > "$work/new.nft"
-    printf '\n%s\n%s\n' "PROPOSED FIREWALL ACCESS" "=================================================="
+    render_rules "${proposal:-$CONF}" > "$work/new.nft"
+    printf '
+%s
+%s
+' "PROPOSED FIREWALL ACCESS" "=================================================="
     summarize_firewall_access < "$work/new.nft"
     echo "  Other inbound connections are blocked. Outbound traffic remains available."
     if nft list table inet "$TABLE" > "$work/previous-live" 2>/dev/null; then
         [[ -f "$RULES" ]] || { die "An unrecognized table named $TABLE exists."; return 1; }
-        printf 'delete table inet %s\n' "$TABLE" > "$work/transaction.nft"
+        printf 'delete table inet %s
+' "$TABLE" > "$work/transaction.nft"
     else
         rm -f "$work/previous-live"
         : > "$work/transaction.nft"
     fi
     [[ ! -e "$RULES" ]] || cp -p "$RULES" "$work/previous-persistent"
+    if [[ -n "$proposal" ]]; then cp -p "$CONF" "$work/previous-config"; cp -p "$proposal" "$work/proposed-config"; fi
+    printf '%s
+' "$CONF" "$RULES" "$SERVICE" "$enabled_before" "$active_before" > "$work/paths"
     cat "$work/new.nft" >> "$work/transaction.nft"
     nft --check -f "$work/transaction.nft"
     echo "Only incoming traffic is filtered. Open a second SSH session and test Plex after applying."
-    confirm_firewall_apply || return 0
+    confirm_firewall_apply || { echo "Firewall configuration declined; previous settings retained."; return 3; }
     cat > "$work/rollback.sh" <<'ROLLBACK'
 #!/usr/bin/env bash
 set -euo pipefail
 w=$1
+# Anchor operations to this directory even if it is retired. A stale timer
+# must never act on a subsequent transaction that reuses the canonical path.
+if ! cd "$w"; then [[ -n "${3:-}" ]] && exit 0; exit 1; fi
+w=.
 exec 8>"$w/lock"
 flock 8
+if [[ -n "${3:-}" ]] && [[ "$(cat "$w/timer" 2>/dev/null || true)" != "$3" ]]; then exit 0; fi
 [[ ! -e "$w/confirmed" && ! -e "$w/rolled-back" ]] || exit 0
+failed=0
+record_failure() { echo "Rollback could not restore $1." >&2; failed=1; }
+restore_file() {
+    local backup="$1" destination="$2"
+    if [[ -f "$backup" ]]; then
+        install -m 600 "$backup" "$destination.rollback-new" &&
+            mv -fT "$destination.rollback-new" "$destination" || return 1
+    else
+        rm -f -- "$destination" || return 1
+    fi
+    sync -f "$(dirname "$destination")"
+}
+if [[ -e "$w/persisting" ]]; then
+    mapfile -t meta < "$w/paths"
+    conf=${meta[0]}
+    rules=${meta[1]}
+    service=${meta[2]}
+    # Restore each component even if another one fails. In particular, failure
+    # to restore service state or a file must not prevent live-rule restoration.
+    if [[ "${meta[3]}" == no ]]; then systemctl disable "$service" || record_failure "service enablement"; fi
+    if [[ "${meta[4]}" == no && "${2:-}" != --boot ]] && systemctl is-active --quiet "$service"; then systemctl stop "$service" || record_failure "service activity"; fi
+    restore_file "$w/previous-persistent" "$rules" || record_failure "saved rules"
+    if [[ -f "$w/previous-config" ]]; then
+        restore_file "$w/previous-config" "$conf" || record_failure "saved allowlist"
+    fi
+    rm -f -- "$rules.transaction-new" "$conf.transaction-new" || record_failure "temporary files"
+fi
 : > "$w/restore.nft"
 if nft list table inet plexinstaller >/dev/null 2>&1; then echo 'delete table inet plexinstaller' > "$w/restore.nft"; fi
 if [[ -f "$w/previous-live" ]]; then cat "$w/previous-live" >> "$w/restore.nft"; fi
-if [[ -s "$w/restore.nft" ]]; then nft -f "$w/restore.nft"; fi
+if [[ -s "$w/restore.nft" ]]; then nft -f "$w/restore.nft" || record_failure "live rules"; fi
+(( failed == 0 )) || exit 1
 touch "$w/rolled-back"
+sync -f "$w"
 ROLLBACK
-    systemd-run --quiet --unit="$timer" --on-active=120s --timer-property=AccuracySec=1s /bin/bash "$work/rollback.sh" "$work"
+    sync -f "$work"
+    touch "$work/armed"
+    sync -f "$work"
     armed=1
+    systemd-run --quiet --unit="$timer" --on-active=120s --timer-property=AccuracySec=1s /bin/bash "$work/rollback.sh" "$work" "" "$timer"
+    exec 8>"$work/lock"
+    flock 8
+    [[ ! -e "$work/rolled-back" ]] || { die "Rollback already occurred; retry from console."; return 1; }
     nft -f "$work/transaction.nft"
-    printf '\n%s\n%s\n' "TEMPORARY FIREWALL ACTIVE" "=================================================="
+    flock -u 8
+    printf '
+%s
+%s
+' "TEMPORARY FIREWALL ACTIVE" "=================================================="
     status_line ON " Rules applied immediately; rollback timer armed (120 seconds)."
     echo "  Test a NEW SSH connection and Plex access now."
     echo "  Do not confirm if either fails. Type KEEP within 90 seconds."
@@ -739,18 +898,32 @@ ROLLBACK
         else rollback_reason="No valid confirmation received."; fi
         return 4
     fi
-    exec 8>"$work/lock"
     flock 8
     if [[ -e "$work/rolled-back" ]] || ! nft list table inet "$TABLE" >/dev/null 2>&1; then flock -u 8; die "Rollback already occurred; retry from console."; return 1; fi
-    persisted=1
-    install -m 600 "$work/new.nft" "$DIR/.firewall-new"
-    mv -fT "$DIR/.firewall-new" "$RULES"
+    if [[ -n "$proposal" ]] && ! cmp -s "$baseline" "$CONF"; then
+        die "Firewall settings changed during review; configure again."
+        return 1
+    fi
+    touch "$work/persisting"
+    sync -f "$work"
+    install -m 600 "$work/new.nft" "$RULES.transaction-new"
+    mv -fT "$RULES.transaction-new" "$RULES"
+    if [[ -n "$proposal" ]]; then
+        install -m 600 "$work/proposed-config" "$CONF.transaction-new"
+        mv -fT "$CONF.transaction-new" "$CONF"
+        sync -f "$(dirname "$CONF")"
+    fi
     # The unit recognizes the live table and does not duplicate rules.
     if ! systemctl enable --now "$SERVICE"; then flock -u 8; die "Could not persist the firewall."; return 1; fi
+    sync -f "$DIR"
     touch "$work/confirmed"
+    sync -f "$work"
     armed=0
     flock -u 8
-    printf '\n%s\n%s\n' "FIREWALL CONFIGURATION COMPLETE" "=================================================="
+    printf '
+%s
+%s
+' "FIREWALL CONFIGURATION COMPLETE" "=================================================="
     status_line ON " Rules are active and saved for reboot."
     status_line OK " Managed firewall service enabled."
     echo "  Advanced settings: sudo plex-firewall edit"
@@ -768,6 +941,7 @@ uninstall_firewall() (
     done
     exec 9>"$UNINSTALL_LOCK"
     flock -n 9 || { die "Firewall changes are in progress; retry later."; return 1; }
+    recover_transaction
     if nft list table inet "$TABLE" >/dev/null 2>&1 && [[ ! -f "$RULES" ]]; then
         die "Unrecognized firewall table; no changes made."; return 1
     fi
@@ -792,9 +966,10 @@ main() {
         edit) edit_config;;
         preview) require_host; safe_config; render_rules "$CONF";;
         apply) apply_with_retry direct;;
-        apply-once) apply_rules;;
+        apply-once) apply_rules "${2:-}" "${3:-}";;
         status) require_host; nft list table inet "$TABLE";;
-        disable) require_host; systemctl disable --now "$SERVICE"; deactivate; echo "Managed rules disabled; configuration retained.";;
+        recover) ( require_host; exec 9>"$UNINSTALL_LOCK"; flock -n 9 || { die "Another firewall change is running."; return 1; }; recover_transaction; echo "Any interrupted firewall transaction has been restored." );;
+        disable) ( require_host; exec 9>"$UNINSTALL_LOCK"; flock -n 9 || { die "Another firewall change is running."; return 1; }; recover_transaction; systemctl disable --now "$SERVICE"; deactivate; echo "Managed rules disabled; configuration retained." );;
         boot) boot;;
         deactivate) require_host; deactivate;;
         -h|--help|help) usage;;
