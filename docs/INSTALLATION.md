@@ -48,6 +48,25 @@ At the NAS wizard, supply the storage address and credentials or enter **S** to 
 
 **At the end**, after Plex and the NAS wizard finish, the installer asks whether to install the optional firewall manager. The initial firewall prompt defaults to Yes when interactive. If you choose Yes, it detects your current SSH client, automatically uses the detected SSH server port, and lists the VM's active IPv4 interface networks, shows all detected addresses and asks whether to approve the entire list (Yes by default) or choose addresses individually (each address approval also defaults to Yes). An approved address gets access to Plex and the configured SSH port only. The proposed rules still require explicit apply confirmation. No text editor is required. See the [firewall guide](FIREWALL.md). When setup finishes, the installer lists the VM’s detected IPv4 web addresses (`http://IP:32400/web/`) and indicates whether Plex is running.
 
+## Claim the Plex server from another network
+
+After a fresh installation or Reset Plex, Plex Web may let you sign in without showing the new-server setup wizard. In that case, use a local SSH tunnel for the initial claim. Plex must be running and your client IP must be permitted to reach the VM over SSH.
+
+1. From the client computer (for Windows, use PowerShell), run the following command. Replace `USERNAME` and `PLEX_VM_IP` with the VM's SSH account and IP address.
+
+   ```bash
+   ssh -N -L 127.0.0.1:8888:127.0.0.1:32400 USERNAME@PLEX_VM_IP
+   ```
+
+   If SSH uses a nonstandard port, add `-p SSH_PORT` to the command. Leave this terminal open.
+2. In the client browser, open [http://127.0.0.1:8888/web/](http://127.0.0.1:8888/web/).
+3. Sign in to your Plex account, claim the server and finish setup.
+4. Stop the tunnel with Ctrl+C. Use the VM's normal Plex web address afterward.
+
+The tunnel is bound to the client loopback interface. No router port forwarding or firewall changes are required. This is a setup-only workaround, not a permanent access method.
+
+See [Plex's official installation guide](https://support.plex.tv/articles/200288586-installation/) for remote initial setup.
+
 ## Existing installation
 
 Run the same installer command above again. The installer detects its managed configuration, performs a read-only health check grouped into Plex/system, NAS/recovery, firewall, and overall status, then offers:
