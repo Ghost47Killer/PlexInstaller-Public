@@ -23,14 +23,14 @@ Run this command from a normal sudo-enabled user (not a root login) on a disposa
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/79117432ad197bf0d955ed68bfc177155f265e4b/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/e581dec14e6fd6a58cb68d92396b1d48f42809bd/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' 'b2e1ce806f507949d632139e4e4ebb95f01fb2de46115cb4f996425e51447797' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' 'a8296b690b2e5845140e2470ee8b1e41a347d5e19da88bfe3c433e8f1705ead3' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
 
-On a new VM, the script installs Plex. If PlexInstaller is already installed, it checks installed components and offers **Update / Repair**, **Reconfigure**, **Uninstall**, or **Exit**. NAS configuration can be skipped. Optional firewall setup is offered at the end (default Yes). The wizard shows your SSH client and active IPv4 networks together for bulk or individual approval.
+On a new VM, the script installs Plex. If PlexInstaller is already installed, it checks installed components and offers **Update / Repair**, **Reconfigure**, **Uninstall**, or **Exit**. Successful Update / Repair and Reconfigure operations return to this menu. NAS configuration can be skipped. Optional firewall setup is offered at the end (default Yes). The wizard shows your SSH client and active IPv4 networks together for bulk or individual approval.
 
 ## Documentation
 
