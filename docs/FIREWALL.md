@@ -2,32 +2,30 @@
 
 ## Optional host firewall
 
-The optional manager is included when you select it at the end of the one-time installation, after Plex and NAS setup. Choosing Yes starts the allowlist wizard directly. It detects the SSH client and actual server port when connected over SSH, and lists active interface IPs and their connected CIDRs. Approve Plex (TCP 32400) and SSH access separately for each suggested network; interface suggestions default to No. Add any additional IP/CIDR when prompted, then review or edit the file. No network is granted unrestricted access. Rules remain unchanged until you review and confirm the apply step. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
+The optional manager is included when you select it at the end of the one-time installation, after Plex and NAS setup. Choosing Yes starts the allowlist wizard directly. It detects the SSH client and actual server port when connected over SSH, and lists active IPv4 interface IPs and their connected CIDRs. Approve Plex (TCP 32400) and SSH access separately for each suggested network; interface suggestions default to No. Add any additional IP/CIDR when prompted, then review and confirm the proposed rules. No manual file editing is required. No network is granted unrestricted access. Rules remain unchanged until you review and confirm the apply step. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
 
-### Add, remove or change allowed IPs
+### Advanced: manually add, remove or change allowed IPs
 
-The file is deliberately simple: one IP address or CIDR per line. Open it with `sudo nano /etc/plex-firewall.conf`. Replace these **documentation-only example addresses** with your actual client and management IPs:
+The file is deliberately simple: one IP address or CIDR per line. Open it with `sudo plex-firewall edit` (or `sudo nano /etc/plex-firewall.conf`). Replace these **documentation-only example addresses** with your actual client and management IPs:
 
 ```ini
 # Devices that can connect to Plex
 PLEX_ALLOW=192.0.2.0/24
-PLEX_ALLOW=2001:db8:1::/64
 
 # Admin devices that can connect via SSH
 SSH_PORT=22
 SSH_ALLOW=198.51.100.25/32
-SSH_ALLOW=2001:db8:2::25/128
 
 # Optional additional specific ports (IP/CIDR followed by one port)
 ALLOW_TCP=192.0.2.10/32 443
 ALLOW_UDP=192.0.2.10/32 123
 ```
 
-IPv4 and IPv6 are supported. A single IP without a prefix is treated as a single host. Add another `PLEX_ALLOW=` or `SSH_ALLOW=` line for each device or subnet. To remove access, delete that line or start it with `#`. Keep only one `SSH_PORT=` line. Optional `ALLOW_TCP=` and `ALLOW_UDP=` entries allow only the specified port for that source; repeat a line for each additional port. Do not add ports you do not need. Changes are not active until applied. Unrestricted /0 networks are rejected. If SSH is intentionally disabled, set `SSH_PORT=0`, remove SSH_ALLOW lines and perform setup from the VM console. The default file leaves addresses commented out; rules cannot be applied until configured. See [configuration example](../config/plex-firewall.conf.example).
+The wizard suggests IPv4 networks only; manually entered IPv6 rules are supported. An IPv6 SSH session must still be covered before applying. A single IP without a prefix is treated as a single host. Add another `PLEX_ALLOW=` or `SSH_ALLOW=` line for each device or subnet. To remove access, delete that line or start it with `#`. Keep only one `SSH_PORT=` line. Optional `ALLOW_TCP=` and `ALLOW_UDP=` entries allow only the specified port for that source; repeat a line for each additional port. Do not add ports you do not need. Changes are not active until applied. Unrestricted /0 networks are rejected. If SSH is intentionally disabled, set `SSH_PORT=0`, remove SSH_ALLOW lines and perform setup from the VM console. The default file leaves addresses commented out; rules cannot be applied until configured. See [configuration example](../config/plex-firewall.conf.example).
 
-### Edit and apply (copy-ready)
+### Reconfigure or apply changes (copy-ready)
 
-To finish configuration later or change existing rules, run `sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall configure` to detect the current SSH client and interface networks, edit the allowlist, then review/apply. Passing this variable through sudo preserves the SSH client information. Alternatively, run this every time you want to add, remove or change an allowed IP:
+To finish configuration later or change existing rules, run `sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall configure` to detect the current SSH client and interface networks, answer the guided prompts, then review/apply. From the VM console, if no SSH addresses are selected, the wizard offers explicit console-only mode. Passing this variable through sudo preserves the SSH client information. For advanced manual changes, run:
 
 ```bash
 sudo nano /etc/plex-firewall.conf &&
