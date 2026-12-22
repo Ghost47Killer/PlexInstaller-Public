@@ -34,14 +34,16 @@ From your normal sudo-enabled user on a disposable Debian VM, copy and run this 
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/2473d291b8159f18c7dedb21820ed4db2db680e8/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/6df7e386be9016959723f35e69c6af35e6db5165/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' 'edfbfd08fe5618897079da1eb96925215a7d3539f70f22a099d094fc9acbddcc' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' '5d590adb73fac115a4785587fb7a0c4b13c601388f3c6ec5a85f6b1e9ff944b0' "$work/install-online.sh" | sha256sum -c -
   sudo bash "$work/install-online.sh" --install --with-firewall
 )
 ```
 
 The online installer downloads and checks the pinned PlexInstaller and optional firewall manager before executing either. The core installer installs Plex dependencies and verifies the vendor APT key. Omit `--with-firewall` to skip firewall manager setup, add `--no-configure` to configure the NAS later, or use `--upgrade` instead of `--install` for an existing managed installation. Setup does not activate firewall rules.
+
+A previous candidate temporarily masked the Plex service. Plex's package installer rejected that full service override. The current script uses a transient systemd condition instead and keeps it until the permanent storage gate is installed. If the prior attempt reported successful rollback, retry using the updated command above; do not manually remove other service overrides.
 
 ## Fresh install (no older version required)
 
