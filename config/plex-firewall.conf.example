@@ -1,12 +1,12 @@
 # PlexInstaller firewall — edit with sudo nano /etc/plex-firewall.conf
 # One IP address or CIDR per line. Remove # and replace the examples.
-# Plex clients (repeat as needed):
-# PLEX_ALLOW=192.0.2.0/24
+# Allowed IPs/networks: Plex TCP 32400 and SSH on SSH_PORT.
+# Repeat ALLOW for each approved address or network.
+# ALLOW=192.0.2.0/24
+# ALLOW=198.51.100.25/32
 
-# SSH management (repeat as needed; use your actual admin IP/subnet):
 SSH_PORT=22
-# SSH_ALLOW=198.51.100.25/32
-# SSH_PORT=0 is console-only; remove SSH_ALLOW entries if used.
+# SSH_PORT=0 disables the built-in SSH allowance (console-only).
 
 # Optional additional ports (one IP/CIDR and one port per line):
 # ALLOW_TCP=192.0.2.10/32 443
