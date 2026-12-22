@@ -34,9 +34,18 @@ require_host() {
     [[ "$(ps -p 1 -o comm=)" == systemd ]] || { die "Run on a booted systemd VM."; return 1; }
 }
 dependencies() {
-    if ! command -v nft >/dev/null || ! command -v python3 >/dev/null || ! command -v nano >/dev/null || ! command -v ip >/dev/null; then
+    local pkg cmd
+    local -a missing=() damaged=()
+    local -A commands=([nftables]=nft [python3]=python3 [nano]=nano [iproute2]=ip)
+    for pkg in nftables python3 nano iproute2; do
+        cmd="${commands[$pkg]}"
+        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null || true)" != installed ]]; then missing+=("$pkg")
+        elif ! command -v "$cmd" >/dev/null; then damaged+=("$pkg"); fi
+    done
+    if (( ${#missing[@]} || ${#damaged[@]} )); then
         apt-get update
-        apt-get install -y --no-install-recommends nftables python3 nano iproute2
+        if (( ${#missing[@]} )); then apt-get install -y --no-install-recommends "${missing[@]}"; fi
+        if (( ${#damaged[@]} )); then apt-get install -y --reinstall --no-install-recommends "${damaged[@]}"; fi
     fi
     command -v nft >/dev/null && command -v python3 >/dev/null && command -v nano >/dev/null && command -v ip >/dev/null
 }
