@@ -54,13 +54,14 @@ fail() { echo "ERROR: $*" >&2; return 1; }
 usage() {
     cat <<'USAGE'
 PlexInstaller v1.5
-  bash install.sh [--install | --upgrade | --repair | --health | --reconfigure | --uninstall] [--no-configure]
+  bash install.sh [--install | --upgrade | --repair | --health | --reconfigure | --uninstall | --reset] [--no-configure]
   --install       Initial installation (no older version required).
   --upgrade       Update Debian, Plex and managed files; no NAS wizard.
   --health        Read-only installation component check.
   --repair        Restore missing dependencies/files and update packages; keep settings.
   --reconfigure   Reconfigure existing NAS settings without reinstalling.
   --uninstall     Remove Plex and managed NAS services; optionally erase local Plex data.
+  --reset         Erase local Plex data; keep Plex and NAS configuration installed.
   --no-configure  Install with storage disabled or skip NAS reconfiguration.
 No option automatically selects upgrade if both managed files exist.
 USAGE
@@ -1824,23 +1825,20 @@ PLEX_DATA_PATH='/var/lib/plexmediaserver/Library/Application Support/Plex Media 
 REMOVE_PLEX_DATA=0
 
 confirm_plex_data_reset() {
-    local answer=
-    echo "Optional clean reinstall: remove local Plex server settings, identity, library database and metadata."
-    echo "This is permanent. Media on the NAS is not part of this directory."
-    echo "Default: keep local Plex data."
-    while read -r -p 'Delete all local Plex server settings and data? [y/N] ' answer; do
+    local answer= mode="${1:-uninstall}"
+    if [[ "$mode" == reset ]]; then
+        echo "Reset Plex keeps the installed application, NAS configuration and firewall."
+    else
+        echo "Optional clean reinstall: remove local Plex data after uninstall."
+    fi
+    echo "Permanently deletes the local server identity, settings, library database and metadata."
+    echo "Media on the NAS is not deleted."
+    while read -e -r -p 'Delete all local Plex server settings and data? [y/N] ' answer; do
         case "${answer,,}" in
             ''|n|no) return 1;;
-            y|yes) break;;
+            y|yes) return 0;;
             *) echo "Please enter Y or N.";;
         esac
-    done
-    [[ "${answer,,}" == y || "${answer,,}" == yes ]] || return 1
-    while IFS= read -e -r -p 'Type DELETE to permanently erase local data, or CANCEL to keep it: ' answer; do
-        answer="${answer#$'\e[200~'}"; answer="${answer%$'\r'}"; answer="${answer%$'\e[201~'}"
-        if [[ "${answer,,}" =~ ^[[:space:]]*delete[[:space:]]*$ ]]; then return 0; fi
-        if [[ "${answer,,}" =~ ^[[:space:]]*(cancel|no|n|0)[[:space:]]*$ ]]; then return 1; fi
-        echo "Confirmation not recognized. Type delete or cancel."
     done
     return 1
 }
@@ -1887,6 +1885,37 @@ erase_local_plex_data() {
     [[ ! -e "$data" && ! -L "$data" ]] || { fail "Local Plex data remains; review manually."; return 1; }
     status_line REMOVED ' Local Plex server settings, identity, library database and metadata.'
     status_line PRESERVED ' Remote NAS media.'
+}
+
+reset_managed_plex() {
+    local unit enabled
+    verify_managed_ownership
+    package_installed && plex_payload_present || { fail "Plex is missing or incomplete; run Update / Repair first."; return 1; }
+    bash "$BASE$MANAGER" validate-config || { fail "NAS settings are invalid; repair before resetting."; return 1; }
+    safe_plex_data_reset || return 1
+    backup_state
+    TRANSACTION=1
+    for unit in "${UNITS[@]}"; do
+        if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
+    done
+    erase_local_plex_data || return 1
+    rm -f -- "$BASE/run/plex-nas/state"
+    enabled=$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")
+    if [[ "${WAS_ACTIVE[plex-nas.timer]}" == yes ]]; then
+        systemctl start plex-nas.timer
+    fi
+    if [[ "$enabled" == yes && ( "${WAS_ACTIVE[plexmediaserver.service]}" == yes || "${WAS_ACTIVE[plex-nas.timer]}" == yes ) ]]; then
+        if bash "$BASE$MANAGER" check; then systemctl start plexmediaserver.service
+        else echo "NAS is unavailable or unsafe; Plex remains stopped until recovery."; fi
+    fi
+    COMMITTED=1
+    printf '\n%s\n%s\n' 'PLEX RESET COMPLETE' '=================================================='
+    status_line PRESERVED ' Plex package, NAS configuration, media and firewall.'
+    if systemctl is-active --quiet plexmediaserver.service; then
+        status_line OK ' Plex restarted. Open its web interface to set it up again.'
+    else
+        status_line INFO ' Plex is stopped. Start it once NAS storage is configured and accessible.'
+    fi
 }
 
 uninstall_managed() {
@@ -2006,14 +2035,14 @@ report_managed_changes() {
 main() {
     while (( $# )); do
         case "$1" in
-            --install|--upgrade|--repair|--health|--reconfigure|--uninstall) [[ "$MODE" == auto ]] || { fail "Choose one installation mode."; return 1; }; MODE=${1#--};;
+            --install|--upgrade|--repair|--health|--reconfigure|--uninstall|--reset) [[ "$MODE" == auto ]] || { fail "Choose one installation mode."; return 1; }; MODE=${1#--};;
             --no-configure) CONFIGURE=0;;
             -h|--help) usage; return 0;;
             *) usage; return 2;;
         esac
         shift
     done
-    [[ $EUID == 0 ]] || { fail "Run: sudo bash install.sh [--install|--upgrade|--reconfigure|--uninstall]"; return 1; }
+    [[ $EUID == 0 ]] || { fail "Run: sudo bash install.sh [--install|--upgrade|--reconfigure|--uninstall|--reset]"; return 1; }
     BASE=
     # Never source external configuration; distribution check only.
     grep -qx 'ID=debian' /etc/os-release || { fail "Only Debian is supported."; return 1; }
@@ -2029,7 +2058,7 @@ main() {
     fi
     if [[ "$MODE" == health || "$MODE" == repair ]]; then
         : # health_check explains missing/unsafe config without overwriting it.
-    elif [[ "$MODE" == upgrade || "$MODE" == reconfigure || "$MODE" == uninstall ]]; then
+    elif [[ "$MODE" == upgrade || "$MODE" == reconfigure || "$MODE" == uninstall || "$MODE" == reset ]]; then
         [[ -f "$CONF" && -f "$MANAGER" ]] || { fail "No existing managed installation; use --install."; return 1; }
     else
         [[ ! -e "$CONF" && ! -e "$MANAGER" ]] || { fail "Managed installation already exists; use --upgrade."; return 1; }
@@ -2054,6 +2083,15 @@ main() {
     trap finish EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    if [[ "$MODE" == reset ]]; then
+        [[ -t 0 && -t 1 ]] || { fail "Reset requires an interactive terminal."; return 1; }
+        if ! confirm_plex_data_reset reset </dev/tty; then
+            echo "Plex reset cancelled; nothing changed."
+            return 3
+        fi
+        reset_managed_plex
+        return 0
+    fi
     if [[ "$MODE" == uninstall ]]; then
         verify_managed_ownership
         [[ -t 0 && -t 1 ]] || { fail "Uninstall requires an interactive terminal."; return 1; }
