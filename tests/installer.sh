@@ -86,7 +86,7 @@ PY
     )
     echo "PASS: single explicit Yes confirms local Plex reset; default and EOF keep data"
 
-    for scenario in fresh upgrade upgrade-removals upgrade-removals-unattended upgrade-protect-plex upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure reset reset-cancel reset-symlink uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
+    for scenario in fresh upgrade upgrade-removals upgrade-removals-unattended upgrade-protect-plex upgrade-foreign-origin upgrade-race-protected upgrade-race-archive upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure reset reset-cancel reset-symlink reset-custom-env uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
@@ -118,7 +118,7 @@ PY
                 grep -qx 'active=1' "$fixture/state/plexmediaserver.service"
                 grep -qx 'active=1' "$fixture/state/plex-nas.timer"
                 ;;
-            rollback|upgrade-protect-plex|upgrade-apt-failure|upgrade-refresh-failure)
+            rollback|upgrade-protect-plex|upgrade-foreign-origin|upgrade-race-protected|upgrade-race-archive|upgrade-apt-failure|upgrade-refresh-failure)
                 test "$rc" != 0
                 cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
                 grep -qx 'old manager' "$fixture/usr/local/sbin/plex-nas"
@@ -170,8 +170,8 @@ PY
                 test ! -e "$fixture/apt-called"
                 test -f "$fixture/var/lib/plexmediaserver/library"
                 ;;
-            reset|reset-cancel|reset-symlink)
-                if [[ "$scenario" == reset-symlink ]]; then test "$rc" != 0; else test "$rc" = 0; fi
+            reset|reset-cancel|reset-symlink|reset-custom-env)
+                if [[ "$scenario" == reset-symlink || "$scenario" == reset-custom-env ]]; then test "$rc" != 0; else test "$rc" = 0; fi
                 test -f "$fixture/package-installed"
                 test -f "$fixture/usr/local/sbin/plex-nas"
                 cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
@@ -267,7 +267,16 @@ esac
 systemctl() {
     local op=$1 unit arg active enabled file
     shift
-    case "$op" in daemon-reload) return 0;; esac
+    case "$op" in
+        daemon-reload) return 0;;
+        show)
+            case "$*" in
+                *--property=EnvironmentFiles*) printf '/etc/default/plexmediaserver (ignore_errors=yes)\n';;
+                *--property=Environment*) printf '"PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support"\n';;
+                *) return 1;;
+            esac
+            return 0;;
+    esac
     unit="${*: -1}"; file=$(state_file "$unit")
     [[ -f "$file" ]] || { [[ "$op" == is-enabled ]] && echo not-found; return 1; }
     active=$(sed -n 's/^active=//p' "$file")
@@ -297,9 +306,39 @@ dpkg-query() {
     elif [[ "${*: -1}" == plexmediaserver ]]; then printf '%s' "$version"
     else return 1; fi
 }
-apt-cache() { if [[ "$MODE" == install && ! -f "$BASE/apt-upgraded" ]]; then printf '  Installed: 1.0\n  Candidate: 1.0\n'; else printf '  Installed: 2.0\n  Candidate: 2.0\n'; fi; }
+printf 'official fixture archive\n' > "$BASE/plex-archive"
+apt-cache() {
+    case "$1" in
+        policy)
+            local origin=https://repo.plex.tv/deb/
+            [[ "$scenario" != upgrade-foreign-origin ]] || origin=https://other.invalid/deb/
+            printf 'plexmediaserver:\n  Installed: 1.0\n  Candidate: 2.0\n  Version table:\n     2.0 500\n        500 %s public/main amd64 Packages\n *** 1.0 100\n        100 /var/lib/dpkg/status\n' "$origin"
+            ;;
+        show) printf 'Package: plexmediaserver\nVersion: 2.0\nSHA256: %s\n' "$(sha256sum "$BASE/plex-archive" | cut -d' ' -f1)";;
+        *) return 1;;
+    esac
+}
 apt-get() {
     touch "$BASE/apt-called"
+    local hook= archive="$BASE/plex-archive" actions=
+    if [[ "$1" == -o && "$2" == DPkg::Pre-Install-Pkgs::* ]]; then
+        hook="${2#*=}"
+        [[ "$3" == -o && "$4" == "DPkg::Tools::Options::$hook::Version=2" ]] || return 105
+        shift 4
+        actions='unrelated-package 1.0 < 2.0 **CONFIGURE**'
+        if [[ "${*: -1}" == dist-upgrade && "$MODE" != install ]]; then
+            actions="$actions"$'\n'"plexmediaserver 1.0 < 2.0 $archive"
+            if [[ "$scenario" == upgrade-removals* ]]; then actions="$actions"$'\n''obsolete-package 1.0 > - **REMOVE**'; fi
+            if [[ "$scenario" == upgrade-race-protected ]]; then actions="$actions"$'\n''plexmediaserver 1.0 > - **REMOVE**'; fi
+            if [[ "$scenario" == upgrade-race-archive ]]; then
+                printf 'unapproved archive\n' > "$BASE/wrong-archive"
+                actions="plexmediaserver 1.0 < 2.0 $BASE/wrong-archive"
+            fi
+        elif [[ "${*: -1}" == plexmediaserver=* ]]; then
+            actions="plexmediaserver - < 2.0 $archive"
+        fi
+        printf 'VERSION 2\nAPT::Test=fixture\n\n%s\n' "$actions" | command bash "$hook" || return 106
+    fi
     if [[ "$*" == 'update --error-on=any' && "$scenario" == upgrade-refresh-failure ]]; then
         return 100
     elif [[ "$*" == '-s dist-upgrade' ]]; then
@@ -326,7 +365,7 @@ apt-get() {
         rm -f "$BASE/package-installed"
     elif [[ "$*" == 'install -y cifs-utils' ]]; then
         rm -f "$BASE/dependency-missing"
-    elif [[ "$*" == 'install -y plexmediaserver' || "$*" == 'install -y --reinstall plexmediaserver' ]]; then
+    elif [[ "$*" == 'install -y plexmediaserver=2.0' || "$*" == 'install -y --reinstall plexmediaserver=2.0' ]]; then
         # Reproduce the real vendor pre-install validation: a complete override
         # or mask at /etc/systemd/system/plexmediaserver.service is rejected.
         [[ ! -e "$BASE/etc/systemd/system/plexmediaserver.service" && ! -L "$BASE/etc/systemd/system/plexmediaserver.service" ]] || return 100
@@ -397,6 +436,10 @@ if [[ "$scenario" == uninstall* || "$scenario" == reset* ]]; then
         sed -i 's/^ENABLED=no/ENABLED=yes/' "$BASE$CONF"
         printf 'NAS_USER=fixture\n' >> "$BASE$CONF"
         cp "$BASE$CONF" "$BASE/original-config"
+        if [[ "$scenario" == reset-custom-env ]]; then
+            mkdir -p "$BASE/etc/default"
+            printf 'PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/custom/plex\n' > "$BASE/etc/default/plexmediaserver"
+        fi
         mkdir -p "$BASE/usr/lib/plexmediaserver" "$BASE/usr/lib/systemd/system"
         touch "$BASE/usr/lib/plexmediaserver/Plex Media Server" "$BASE/usr/lib/systemd/system/plexmediaserver.service" "$BASE/firewall-sentinel"
         chmod 755 "$BASE/usr/lib/plexmediaserver/Plex Media Server"
