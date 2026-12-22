@@ -31,10 +31,12 @@ fail() { echo "ERROR: $*" >&2; return 1; }
 usage() {
     cat <<'USAGE'
 PlexInstaller v1.5
-  bash install.sh [--install | --upgrade] [--no-configure]
+  bash install.sh [--install | --upgrade | --reconfigure | --uninstall] [--no-configure]
   --install       Initial installation (no older version required).
   --upgrade       Upgrade existing managed setup; no APT or NAS wizard.
-  --no-configure  Install with storage disabled; configure later.
+  --reconfigure   Reconfigure existing NAS settings without reinstalling.
+  --uninstall     Remove Plex and managed NAS services after confirmation; retain library.
+  --no-configure  Install with storage disabled or skip NAS reconfiguration.
 No option automatically selects upgrade if both managed files exist.
 USAGE
 }
@@ -1398,17 +1400,86 @@ apply_managed() {
     fi
 }
 
+verify_managed_ownership() {
+    local path
+    for path in "$CONF" "$MANAGER" /etc/systemd/system/plex-nas.service /etc/systemd/system/plex-nas.timer /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf; do
+        [[ -f "$BASE$path" && ! -L "$BASE$path" && "$(stat -c %u "$BASE$path")" == 0 && -z "$(find "$BASE$path" -maxdepth 0 -perm /022 -print)" ]] || { fail "Incomplete or unexpected managed file at $path; review manually."; return 1; }
+    done
+    grep -Fq 'CONF="/etc/plex-nas.conf"' "$BASE$MANAGER" &&
+    grep -Fq 'PLEX STORAGE MANAGEMENT' "$BASE$MANAGER" &&
+    grep -Fxq 'ExecStart=/usr/local/sbin/plex-nas recover' "$BASE/etc/systemd/system/plex-nas.service" &&
+    grep -Fxq 'Unit=plex-nas.service' "$BASE/etc/systemd/system/plex-nas.timer" &&
+    grep -Fxq 'ExecStartPre=+/usr/local/sbin/plex-nas check' "$BASE/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf" ||
+        { fail "Existing files do not match PlexInstaller-managed services."; return 1; }
+    [[ "$(stat -c '%u:%a' "$BASE$CONF")" == '0:600' ]] || { fail "Expected root-owned NAS configuration (mode 600)."; return 1; }
+}
+
+uninstall_managed() {
+    local unit expected= actual plan path source_file key_file ref_rc=0
+    # No automatic removal of an unrelated or manually maintained mount.
+    if awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; then
+        fail "A manual fstab entry exists for /mnt/Plex. Review before uninstall."; return 1
+    fi
+    if findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
+        expected=$(awk -F= '$1=="NAS_IP"{ip=substr($0,index($0,"=")+1)} $1=="NAS_SHARE"{share=substr($0,index($0,"=")+1)} END{if(ip!=""&&share!="")print "//"ip"/"share}' "$BASE$CONF")
+        actual=$(findmnt -n -M /mnt/Plex -t cifs -o SOURCE) || { fail "Unknown mount at /mnt/Plex; not unmounting."; return 1; }
+        [[ -n "$expected" && "$actual" == "$expected" ]] || { fail "Mount does not match the configured NAS; not unmounting."; return 1; }
+    fi
+    if package_installed; then
+        plan=$(LC_ALL=C apt-get -s -o APT::Get::AutomaticRemove=false remove plexmediaserver) || return 1
+        if ! awk '/^(Remv|Purg|Inst) / { if ($1!="Remv" || $2 !~ /^plexmediaserver(:[[:alnum:]-]+)?$/) bad=1; else found=1 } END{exit (bad||!found)}' <<< "$plan"; then
+            fail "APT removal would affect additional packages or could not be verified; nothing removed."; return 1
+        fi
+    fi
+    backup_state
+    TRANSACTION=1
+    for unit in "${UNITS[@]}"; do
+        if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
+    done
+    systemctl disable plex-nas.timer
+    if package_installed; then systemctl disable plexmediaserver.service; fi
+    if findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
+        [[ "$(findmnt -n -M /mnt/Plex -t cifs -o SOURCE)" == "$expected" && -n "$expected" ]] || { fail "NAS mount changed; not unmounting."; return 1; }
+        timeout -k 5 30 umount /mnt/Plex || { fail "NAS mount is busy; stop using it and retry."; return 1; }
+    fi
+    # Package operations are not transactional. Keep the backup and managed
+    # files intact if removal fails; do not restart Plex on an unmounted NAS.
+    COMMITTED=1
+    if package_installed; then
+        if ! apt-get -y -o APT::Get::AutomaticRemove=false remove plexmediaserver || package_installed; then
+            fail "Plex removal did not complete. Services remain stopped; managed files and backup retained. Retry after reviewing APT."; return 1
+        fi
+    fi
+    for path in /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf /etc/systemd/system/plex-nas.timer /etc/systemd/system/plex-nas.service "$MANAGER" "$CONF" /run/plex-nas/state; do
+        rm -f -- "$BASE$path"
+    done
+    source_file="$BASE/etc/apt/sources.list.d/plex.list"
+    key_file="$BASE/etc/apt/keyrings/plexmediaserver.v2.gpg"
+    # Delete only our exact APT source and a key not referenced by another source.
+    if [[ -f "$source_file" && ! -L "$source_file" && "$(cat "$source_file")" == 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' ]]; then
+        rm -f -- "$source_file"
+        grep -rFq '/etc/apt/keyrings/plexmediaserver.v2.gpg' "$BASE/etc/apt/sources.list.d" "$BASE/etc/apt/sources.list" 2>/dev/null || ref_rc=$?
+        if [[ "$ref_rc" == 1 && ! -L "$key_file" ]]; then
+            rm -f -- "$key_file"
+        fi
+    fi
+    systemctl daemon-reload
+    # Never delete the library, NAS files, mount contents or shared dependencies.
+    echo "Plex and the NAS manager were removed without purging. Managed configuration backup: $BACKUP"
+    echo "Plex library data and NAS media were not deliberately deleted; shared dependencies were retained."
+}
+
 main() {
     while (( $# )); do
         case "$1" in
-            --install|--upgrade) [[ "$MODE" == auto ]] || { fail "Choose one installation mode."; return 1; }; MODE=${1#--};;
+            --install|--upgrade|--reconfigure|--uninstall) [[ "$MODE" == auto ]] || { fail "Choose one installation mode."; return 1; }; MODE=${1#--};;
             --no-configure) CONFIGURE=0;;
             -h|--help) usage; return 0;;
             *) usage; return 2;;
         esac
         shift
     done
-    [[ $EUID == 0 ]] || { fail "Run: sudo bash install.sh [--install|--upgrade]"; return 1; }
+    [[ $EUID == 0 ]] || { fail "Run: sudo bash install.sh [--install|--upgrade|--reconfigure|--uninstall]"; return 1; }
     BASE=
     # Never source external configuration; distribution check only.
     grep -qx 'ID=debian' /etc/os-release || { fail "Only Debian is supported."; return 1; }
@@ -1422,17 +1493,35 @@ main() {
         else fail "Incomplete existing managed installation. Review before proceeding."; return 1
         fi
     fi
-    if [[ "$MODE" == upgrade ]]; then
+    if [[ "$MODE" == upgrade || "$MODE" == reconfigure || "$MODE" == uninstall ]]; then
         [[ -f "$CONF" && -f "$MANAGER" ]] || { fail "No existing managed installation; use --install."; return 1; }
     else
         [[ ! -e "$CONF" && ! -e "$MANAGER" ]] || { fail "Managed installation already exists; use --upgrade."; return 1; }
     fi
     check_prerequisites
+    if [[ "$MODE" == reconfigure ]]; then
+        verify_managed_ownership
+        package_installed || { fail "Plex package is missing."; return 1; }
+        flock -u 9
+        exec 9>&-
+        if (( CONFIGURE )); then "$MANAGER" configure; fi
+        return 0
+    fi
     mkdir -p /root/plex-nas-backups
     chmod 700 /root/plex-nas-backups
     trap finish EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    if [[ "$MODE" == uninstall ]]; then
+        verify_managed_ownership
+        [[ -t 0 && -t 1 ]] || { fail "Uninstall requires an interactive terminal."; return 1; }
+        echo "Uninstall stops Plex and removes the package and NAS manager (no purge). Back up your library before continuing. NAS media is not deleted."
+        local answer
+        read -r -p 'Type UNINSTALL to proceed: ' answer
+        if [[ "$answer" != UNINSTALL ]]; then echo "Uninstall cancelled; nothing removed."; return 3; fi
+        uninstall_managed
+        return 0
+    fi
     stage_payload
     if [[ "$MODE" == upgrade ]]; then validate_existing; fi
     backup_state
