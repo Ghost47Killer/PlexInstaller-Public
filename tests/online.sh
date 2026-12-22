@@ -111,9 +111,9 @@ plex_package_present() { return 1; }
 online_interactive() { return 0; }
 select_mode auto <<< 1 > "$work/menu-preview"; test "$SELECTED_MODE" = --upgrade
 grep -Fxq "MANAGE PLEXINSTALLER" "$work/menu-preview"
-grep -Eq "^  1\) Update / Repair[[:space:]]+Update components" "$work/menu-preview"
+grep -Eq "^  1\) Update / Repair[[:space:]]+Update Debian, Plex and installer" "$work/menu-preview"
 ! grep -q "4) Repair" "$work/menu-preview"
-grep -Eq "^  3\) Uninstall[[:space:]]+Remove Plex; keep local library data" "$work/menu-preview"
+grep -Eq "^  3\) Uninstall[[:space:]]+Remove Plex; optionally erase local data" "$work/menu-preview"
 select_mode auto <<< 2; test "$SELECTED_MODE" = --reconfigure
 select_mode auto <<< 3; test "$SELECTED_MODE" = --uninstall
 installation_health() { return 4; }
