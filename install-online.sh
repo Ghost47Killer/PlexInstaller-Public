@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/c7fe1287e1a289648fbe08b64cbe2af3be4812c9/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/4dd444a8fe2e371f37e4f8a0f51ce9ecd5a7270a/firewall.sh'
-FIREWALL_SHA256='805ee8539e4c3487ae68dd4ec3b23d9abac1612e89b177c20143663b77ab7332'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/4f7618d9ce0b83cb8a79e3685e4e9197887ee844/firewall.sh'
+FIREWALL_SHA256='d84d89964c56965a725310fb05b279dd608d68a26438b5aed0de011896417654'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
 INSTALL_SHA256='e15708531f0f8caaf17169e7803cfadd63649f7c98f8e2ed0c5f9af379eb841b'
@@ -59,7 +59,7 @@ select_firewall() {
         no) WITH_FIREWALL=0;;
         ask)
             WITH_FIREWALL=0
-            if online_interactive && read -r -p 'Install the optional Plex firewall manager? [y/N] ' answer &&
+            if online_interactive && read -r -p 'Install and configure the optional Plex firewall? [y/N] ' answer &&
                 [[ "$answer" == y || "$answer" == Y ]]; then WITH_FIREWALL=1; fi
             ;;
     esac
