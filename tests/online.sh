@@ -96,6 +96,7 @@ test ! -e "$FIREWALL_RESULT"
 echo "PASS: firewall prompt at end; skip and failed install paths"
 
 
+installation_health() { return 0; }
 managed_installation() { return 0; }
 partial_installation() { return 1; }
 plex_package_present() { return 1; }
@@ -103,6 +104,13 @@ online_interactive() { return 0; }
 select_mode auto <<< 1; test "$SELECTED_MODE" = --upgrade
 select_mode auto <<< 2; test "$SELECTED_MODE" = --reconfigure
 select_mode auto <<< 3; test "$SELECTED_MODE" = --uninstall
+select_mode auto <<< 4; test "$SELECTED_MODE" = --repair
+installation_health() { return 4; }
+select_mode auto <<< $'1\n4'; test "$SELECTED_MODE" = --repair
+if select_mode --upgrade; then exit 1; fi
+installation_health() { return 5; }
+if select_mode --repair; then exit 1; fi
+installation_health() { return 0; }
 rc=0
 select_mode auto <<< 0 || rc=$?
 test "$rc" = 3
@@ -133,6 +141,15 @@ test "$(cat "$FIREWALL_RESULT")" = uninstall
 rm -f "$FIREWALL_RESULT"
 download_and_run --uninstall <<< n
 test ! -e "$FIREWALL_RESULT"
+firewall_footprint() { return 0; }
+firewall_health() { return 4; }
+RECHECK_RESULT="$work/rechecked"
+installation_health() { echo "Health rechecked" > "$RECHECK_RESULT"; return 0; }
+download_and_run --repair
+test "$(cat "$RESULT_FILE")" = --repair
+test "$(cat "$FIREWALL_RESULT")" = $'setup\n--no-configure'
+test -f "$work/rechecked"
+rm -f "$FIREWALL_RESULT"
 printf '%s\n' '#!/bin/bash' 'exit 3' > "$fixture_path"
 INSTALL_SHA256=$(sha256sum "$fixture_path" | cut -d ' ' -f1)
 download_and_run --uninstall <<< y
