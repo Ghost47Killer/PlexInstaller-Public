@@ -168,3 +168,45 @@ INSTALL_SHA256=$(sha256sum "$fixture_path" | cut -d ' ' -f1)
 download_and_run --uninstall <<< y
 test ! -e "$FIREWALL_RESULT"
 echo "PASS: update preserves firewall, separate reconfigure choices, optional uninstall and cancelled uninstall"
+
+# Exercise the real management session, with only machine effects mocked.
+managed_installation() { return 0; }
+online_interactive() { return 0; }
+installation_health() { printf 'health\n' >> "$work/session-health"; return "${FIXTURE_HEALTH:-0}"; }
+download_and_run() {
+    printf '%s\n' "$1" >> "$work/session-operations"
+    if [[ "$1" == --upgrade || "$1" == --repair ]]; then
+        printf 'Post-operation health check\n'
+        printf 'health\n' >> "$work/session-health"
+    fi
+    return "${FIXTURE_RESULT:-0}"
+}
+run_session_fixture() {
+    : > "$work/session-operations"; : > "$work/session-health"
+    manage_session "$1" <<< "$2" > "$work/session-menu"
+}
+run_session_fixture auto $'1\n2\n0'
+test "$(cat "$work/session-operations")" = $'--upgrade\n--reconfigure'
+test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 3
+test "$(grep -c '^health$' "$work/session-health")" = 3
+FIXTURE_HEALTH=4 run_session_fixture auto $'1\n0'
+test "$(cat "$work/session-operations")" = --repair
+test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 2
+run_session_fixture --upgrade $'1\n0'
+test "$(cat "$work/session-operations")" = --upgrade
+! grep -q 'MANAGE PLEXINSTALLER' "$work/session-menu"
+run_session_fixture auto $'3\n1'
+test "$(cat "$work/session-operations")" = --uninstall
+test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 1
+run_session_fixture auto $'1'
+test "$(cat "$work/session-operations")" = --upgrade
+test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 2
+: > "$work/session-operations"; : > "$work/session-health"
+set +e
+( FIXTURE_RESULT=42 manage_session auto <<< $'1\n2\n0' > "$work/session-menu" )
+session_rc=$?
+set -e
+test "$session_rc" = 42
+test "$(cat "$work/session-operations")" = --upgrade
+test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 1
+echo "PASS: Update / Repair returns to menu, reconfigure returns, explicit modes and uninstall are one-shot, EOF exits, failures stop"
