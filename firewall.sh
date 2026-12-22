@@ -153,7 +153,7 @@ check_other_firewall() {
 interactive_session() { [[ -t 0 && -t 1 ]]; }
 suggest_allowlist() {
     # Keep the Python program on stdin and the operator's responses on fd 3.
-    python3 - "$CONF" "${SSH_CONNECTION:-}" 3<&0 <<'PY'
+    python3 - "$CONF" "${SSH_CONNECTION:-}" "${1:-append}" 3<&0 <<'PY'
 import ipaddress, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -177,6 +177,25 @@ try:
 except ValueError:
     print("Existing configuration needs manual correction. Run: sudo plex-firewall edit")
     sys.exit(1)
+
+replace_mode = sys.argv[3] == "replace"
+saved = {key: list(nets) for key, nets in allowed.items()}
+saved_ipv4 = set()
+if replace_mode:
+    # Rebuild the standard IPv4 allowlist from explicitly selected entries.
+    # Preserve the SSH port, comments, IPv6/manual custom-port rules.
+    retained = []
+    for line in lines:
+        key, sep, value = line.split("#", 1)[0].partition("=")
+        if sep and key.strip() in allowed:
+            net = ipaddress.ip_network(value.strip(), strict=False)
+            if net.version == 4:
+                saved_ipv4.add(net)
+                continue
+        retained.append(line)
+    lines = retained
+    allowed = {key: [n for n in nets if n.version != 4] for key, nets in allowed.items()}
+    port_index = next((i for i, line in enumerate(lines) if line.split("#",1)[0].partition("=")[0].strip()=="SSH_PORT"), None)
 
 def ask(question, default=False):
     print(question + (" [Y/n] " if default else " [y/N] "), end="", flush=True)
@@ -243,9 +262,15 @@ try:
     with os.fdopen(3) as responses:
         ssh = sys.argv[2].split()
         candidates = []
+        print("\nFIREWALL SETUP")
+        print("==================================================")
         print("Approved IPs and networks can access Plex TCP 32400 and the configured SSH port only.")
         print("SSH remains enabled for approved addresses unless SSH_PORT=0 was deliberately set in advanced configuration from the VM console.")
         print("If no address is approved, the firewall will not apply incomplete access rules.")
+        if replace_mode:
+            print("Rebuilding the IPv4 allowlist: approve the addresses you want to keep.")
+            print("A broader approved network also permits every IP inside it.")
+            print("Existing IPv6 and advanced custom-port rules are preserved. Approved legacy IPv4 entries use shared Plex/SSH access.")
         if ssh:
             try:
                 if len(ssh) != 4:
@@ -295,19 +320,29 @@ try:
                     continue
                 seen.add(net)
                 candidates.append((f"{name} ({local})", net, True))
-        print("\nDETECTED IP ADDRESSES & NETWORKS")
+        if replace_mode:
+            for net in sorted(saved_ipv4, key=lambda n: (int(n.network_address),n.prefixlen)):
+                if net not in seen:
+                    candidates.append(("Previously saved address", net, True))
+                    seen.add(net)
+        print("\nDETECTED & SAVED IP ADDRESSES / NETWORKS" if replace_mode else "\nDETECTED IP ADDRESSES & NETWORKS")
         print("--------------------------------------------------")
         pending = []
         for label, net, default in candidates:
-            state = "already allowed" if shared_covered(net) else "new"
-            print(f"  {label:<26} {str(net):<18} [{state}]")
-            if not shared_covered(net):
+            if replace_mode:
+                state = "previously allowed" if any(net.version == old.version and net.subnet_of(old) for old in saved_ipv4) else "new"
                 pending.append((label, net, default))
+            else:
+                state = "already allowed" if shared_covered(net) else "new"
+                if not shared_covered(net):
+                    pending.append((label, net, default))
+            print(f"  {label:<26} {str(net):<18} [{state}]")
         if not candidates:
             print("  No automatic suggestions. Add your IPs manually below.")
         elif pending:
             print("Only approve IPs and networks you trust.")
-            if ask("Allow all new IPs and networks listed above?", True):
+            prompt = "Allow all IPs and networks listed above?" if replace_mode else "Allow all new IPs and networks listed above?"
+            if ask(prompt, True):
                 for _, net, _ in pending:
                     add_address(net)
             else:
@@ -326,6 +361,9 @@ try:
                 print("Invalid or unrestricted network; try again.")
                 continue
             add_address(net)
+        if replace_mode and not any(n.version == 4 for n in allowed["ALLOW"]) and not any(n.version == 6 for n in allowed["ALLOW"] + allowed["PLEX_ALLOW"]):
+            print("No standard addresses approved. Existing saved configuration and live rules remain unchanged.")
+            sys.exit(3)
         if ssh and len(ssh) == 4:
             try:
                 peer_net = ipaddress.ip_network(ssh[0], strict=False)
@@ -353,11 +391,62 @@ if updated != original:
 PY
 }
 
+summarize_firewall_access() {
+    python3 -c '
+import re, sys
+raw=sys.stdin.read()
+entries={}
+rx=re.compile(r"^\s*(?:ip|ip6)\s+saddr\s+(\{[^}]+\}|\S+)\s+(tcp|udp)\s+dport\s+(\{[^}]+\}|\S+)(?:\s+counter\s+packets\s+\d+\s+bytes\s+\d+)?\s+accept\s*$")
+for line in raw.splitlines():
+    m=rx.match(line)
+    if not m:
+        continue
+    sources=[s.strip() for s in m.group(1).strip("{} ").split(",")]
+    ports=[p.strip() for p in m.group(3).strip("{} ").split(",")]
+    for source in sources:
+        entries.setdefault(source,set()).update(f"{m.group(2).upper()} {p}" for p in ports)
+if entries:
+    print("  {:<28} {}".format("IP / NETWORK", "ALLOWED PORTS"))
+    for source, ports in sorted(entries.items()):
+        port_text=", ".join(sorted(ports))
+        print(f"  {source:<28} {port_text}")
+    print("\n  Essential DHCP, ICMP and established connections are allowed.")
+    if any("saddr" in line and "dport" in line and "accept" in line and not rx.match(line) and "udp sport" not in line for line in raw.splitlines()):
+        print("  Additional live rule detail:\n"+raw)
+else:
+    print("  Rule detail:\n"+raw)
+'
+}
+show_active_access() {
+    require_host || return 1
+    local live
+    printf '\n%s\n%s\n' 'CURRENT ACTIVE FIREWALL ACCESS' '=================================================='
+    if live=$(nft -n list table inet "$TABLE" 2>/dev/null); then
+        echo "  [ON] Managed firewall is active."
+        printf '%s\n' "$live" | summarize_firewall_access
+    elif nft -n list ruleset >/dev/null 2>&1; then
+        echo "  [OFF] No managed firewall rules are active."
+    else
+        die "Could not inspect the live firewall; no modification attempted."
+        return 1
+    fi
+    if [[ -f "$CONF" && ! -L "$CONF" ]]; then
+        printf '\n%s\n%s\n' 'SAVED ACCESS LIST (may include unapplied changes)' '--------------------------------------------------'
+        awk -F= '/^[[:space:]]*(ALLOW|PLEX_ALLOW|SSH_ALLOW|ALLOW_TCP|ALLOW_UDP|SSH_PORT)[[:space:]]*=/ {print "  "$0}' "$CONF"
+    fi
+    echo
+}
+confirm_modify_firewall() {
+    local answer
+    read -r -p 'Modify existing firewall rules? [Y/n] ' answer || return 1
+    [[ -z "$answer" || "${answer,,}" == y || "${answer,,}" == yes ]]
+}
+
 prepare_allowlist() {
     require_host || return 1
     safe_config || return 1
     interactive_session || { die "Configure requires an interactive terminal."; return 1; }
-    suggest_allowlist || return $?
+    suggest_allowlist "${1:-append}" || return $?
     safe_config || return 1
     if ! render_rules "$CONF" >/dev/null; then
         echo "No firewall rules changed. Run configure again or use sudo plex-firewall edit." >&2
@@ -366,11 +455,11 @@ prepare_allowlist() {
 }
 retry_firewall_choice() {
     local answer
-    while read -r -p 'Retry firewall configuration or skip? [R/S]: ' answer; do
+    while read -r -p 'Retry firewall configuration? [Y/n] ' answer; do
         case "${answer,,}" in
-            r|retry) return 0;;
-            s|skip) return 1;;
-            *) echo "Choose R to retry or S to skip.";;
+            ''|y|yes) return 0;;
+            n|no) return 1;;
+            *) echo "Please enter Y or N.";;
         esac
     done
     return 1
@@ -389,11 +478,19 @@ apply_with_retry() {
             echo "Firewall setup skipped. Previous live rules remain in place."
             return 3
         fi
-        if [[ "$mode" == configure ]]; then prepare_allowlist || return $?; fi
+        if [[ "$mode" == configure ]]; then prepare_allowlist replace || return $?; fi
     done
 }
 configure_rules() {
-    prepare_allowlist
+    local mode=append
+    if [[ "${1:-}" == --reviewed ]]; then
+        mode=replace
+    elif [[ "${1:-}" == --review || -f "$RULES" ]]; then
+        show_active_access
+        confirm_modify_firewall || { echo "Firewall rules unchanged."; return 3; }
+        mode=replace
+    fi
+    prepare_allowlist "$mode"
     apply_with_retry configure
 }
 edit_config() {
@@ -409,7 +506,8 @@ configure_after_setup() {
         # A separate invocation retains fail-fast semantics inside the applying
         # command; an optional firewall failure must not undo Plex installation.
         local rc=0
-        "$CMD" configure || rc=$?
+        if [[ "${1:-}" == --reconfigure ]]; then "$CMD" configure --reviewed || rc=$?
+        else "$CMD" configure || rc=$?; fi
         case "$rc" in
             0) echo "Firewall configuration finished.";;
             3) echo "Firewall configuration skipped; previous live rules retained.";;
@@ -423,6 +521,11 @@ configure_after_setup() {
 setup() {
     require_host
     local manager_result=RESTORED unit_result=RESTORED config_result=CREATED
+    if [[ "${1:-}" == --reconfigure ]]; then
+        interactive_session || { echo "Interactive reconfiguration skipped."; return 0; }
+        show_active_access || return $?
+        confirm_modify_firewall || { echo "Firewall rules unchanged."; return 0; }
+    fi
     dependencies
     [[ ! -L "$CONF" && ! -L "$DIR" && ! -L "$CMD" && ! -L "$UNIT" ]] || { die "Unexpected symlink in firewall installation path."; return 1; }
     if [[ -e "$CMD" ]] && ! grep -Fq "Optional host-only nftables firewall" "$CMD"; then die "An unrelated command exists at $CMD."; return 1; fi
@@ -480,10 +583,8 @@ UNIT
         echo "  [PRESERVED] Existing live and saved firewall rules"
     fi
     echo "Firewall manager installed; existing rules are unchanged."
-    echo "Edit: sudo nano $CONF"
-    echo "Preview: sudo plex-firewall preview"
-    echo "Apply: sudo plex-firewall apply"
-    if [[ "${1:-}" != --no-configure ]]; then configure_after_setup; fi
+    if [[ "${1:-}" == --no-configure ]]; then echo "Advanced controls: sudo plex-firewall edit | preview | apply"; fi
+    if [[ "${1:-}" != --no-configure ]]; then configure_after_setup "${1:-}"; fi
 }
 deactivate() {
     [[ -f "$RULES" && -f "$UNIT" ]] || { die "No managed firewall configuration."; return 1; }
@@ -541,7 +642,9 @@ apply_rules() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
     render_rules "$CONF" > "$work/new.nft"
-    cat "$work/new.nft"
+    printf '\n%s\n%s\n' "PROPOSED FIREWALL ACCESS" "=================================================="
+    summarize_firewall_access < "$work/new.nft"
+    echo "  Other inbound connections are blocked. Outbound traffic remains available."
     if nft list table inet "$TABLE" > "$work/previous-live" 2>/dev/null; then
         [[ -f "$RULES" ]] || { die "An unrecognized table named $TABLE exists."; return 1; }
         printf 'delete table inet %s\n' "$TABLE" > "$work/transaction.nft"
@@ -567,12 +670,15 @@ if [[ -f "$w/previous-live" ]]; then cat "$w/previous-live" >> "$w/restore.nft";
 if [[ -s "$w/restore.nft" ]]; then nft -f "$w/restore.nft"; fi
 touch "$w/rolled-back"
 ROLLBACK
-    systemd-run --unit="$timer" --on-active=120s --timer-property=AccuracySec=1s /bin/bash "$work/rollback.sh" "$work"
+    systemd-run --quiet --unit="$timer" --on-active=120s --timer-property=AccuracySec=1s /bin/bash "$work/rollback.sh" "$work"
     armed=1
     nft -f "$work/transaction.nft"
-    echo "Test a NEW SSH connection and Plex access now. Do not confirm if either fails."
+    printf '\n%s\n%s\n' "TEMPORARY FIREWALL ACTIVE" "=================================================="
+    echo "  [ON] Rules applied immediately; rollback timer armed (120 seconds)."
+    echo "  Test a NEW SSH connection and Plex access now."
+    echo "  Do not confirm if either fails. Type KEEP within 90 seconds."
     read -r -t 90 -p 'Type KEEP to save the rules: ' answer || read_rc=$?
-    if (( read_rc != 0 )) || [[ "$answer" != KEEP ]]; then
+    if (( read_rc != 0 )) || [[ "${answer^^}" != KEEP ]]; then
         if (( read_rc > 128 )); then rollback_reason="No confirmation received before the timeout."
         else rollback_reason="No valid confirmation received."; fi
         return 4
@@ -588,7 +694,10 @@ ROLLBACK
     touch "$work/confirmed"
     armed=0
     flock -u 8
-    echo "Firewall applied and saved for reboot. Edit $CONF to change the allowlist."
+    printf '\n%s\n%s\n' "FIREWALL CONFIGURATION COMPLETE" "=================================================="
+    echo "  [ON] Rules are active and saved for reboot."
+    echo "  [OK] Managed firewall service enabled."
+    echo "  Advanced settings: sudo plex-firewall edit"
 )
 uninstall_firewall() (
     require_host
@@ -621,9 +730,9 @@ uninstall_firewall() (
 
 main() {
     case "${1:-help}" in
-        setup) [[ $# -le 2 && ( $# -eq 1 || "$2" == --no-configure ) ]] || { usage; return 2; }; setup "${2:-}";;
+        setup) [[ $# -le 2 && ( $# -eq 1 || "$2" == --no-configure || "$2" == --reconfigure ) ]] || { usage; return 2; }; setup "${2:-}";;
         uninstall) uninstall_firewall;;
-        configure) configure_rules;;
+        configure) configure_rules "${2:-}";;
         edit) edit_config;;
         preview) require_host; safe_config; render_rules "$CONF";;
         apply) apply_with_retry direct;;
