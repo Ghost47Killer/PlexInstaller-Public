@@ -21,15 +21,15 @@ On a clean VM, the script installs dependencies, verifies the Plex APT signing k
 
 At the NAS wizard, supply the storage address and credentials or enter **S** to skip. NAS access defaults to read-only. If you skip, Plex remains stopped until the NAS is configured. To configure it later, follow the [NAS setup guide](NAS.md).
 
-**At the end**, after Plex and the NAS wizard finish, the installer asks whether to install the optional firewall manager. The initial firewall prompt defaults to No. If you choose Yes, it detects your current SSH client and the VM's active IPv4 interface networks, shows all detected addresses and asks whether to approve the entire list (Yes by default) or choose addresses individually (each address approval also defaults to Yes). An approved address gets access to Plex and the configured SSH port only. The proposed rules still require explicit apply confirmation. No text editor is required. See the [firewall guide](FIREWALL.md).
+**At the end**, after Plex and the NAS wizard finish, the installer asks whether to install the optional firewall manager. The initial firewall prompt defaults to Yes when interactive. If you choose Yes, it detects your current SSH client and the VM's active IPv4 interface networks, shows all detected addresses and asks whether to approve the entire list (Yes by default) or choose addresses individually (each address approval also defaults to Yes). An approved address gets access to Plex and the configured SSH port only. The proposed rules still require explicit apply confirmation. No text editor is required. See the [firewall guide](FIREWALL.md).
 
 ## Existing installation
 
 Run the same command from the main page again. The installer detects its managed configuration, performs a read-only health check grouped into Plex/system, NAS/recovery, firewall, and overall status, then offers:
 
 1. **Update:** refresh the installer-managed NAS services and existing firewall manager without changing saved configuration or active firewall rules. The Plex package itself uses [APT updates](MAINTENANCE.md).
-2. **Reconfigure:** choose NAS storage and/or firewall configuration separately, without reinstalling Plex.
-3. **Uninstall Plex:** stop Plex and managed recovery, disconnect the SMB mount, remove the Plex package without purging, remove managed local NAS configuration and services, and optionally remove the managed firewall. The local Plex library database is retained; the remote NAS is not modified. Back up your library before proceeding. Confirm by typing `UNINSTALL`.
+2. **Reconfigure:** choose NAS storage and/or firewall configuration separately (both default Yes when prompted), without reinstalling Plex.
+3. **Uninstall Plex:** stop Plex and managed recovery, disconnect the SMB mount, remove the Plex package without purging, remove managed local NAS configuration and services, and optionally remove the managed firewall (default Yes after the uninstall confirmation). The local Plex library database is retained; the remote NAS is not modified. Back up your library before proceeding. Confirm by typing `UNINSTALL`.
 4. **Repair:** restore missing dependencies, Plex package/executable, installer-managed services and signing key, and existing firewall manager components while preserving saved settings. Services may restart. Rechecks health afterwards. If configuration is lost or unknown files would be overwritten, Repair is unavailable until manual review.
 0. **Exit:** make no changes.
 
