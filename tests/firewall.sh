@@ -56,3 +56,23 @@ echo "PASS: previous rules restored by rollback, confirmed rules retained"
 awk "/^        cat > .*<<'CONFIG'/ {inside=1;next} /^CONFIG$/ {inside=0} inside" firewall.sh > "$work/example"
 cmp "$work/example" config/plex-firewall.conf.example
 echo "PASS: documented example matches installed configuration"
+# No host changes: mock editor/apply and the installed command.
+interactive_session() { return 0; }
+CMD="$work/manager"
+export CONFIGURE_LOG="$work/configure-log"
+printf '%s\n' '#!/bin/bash' 'echo "$*" >> "$CONFIGURE_LOG"' > "$CMD"
+chmod +x "$CMD"
+offer_configuration <<< n
+test ! -e "$CONFIGURE_LOG"
+offer_configuration <<< y
+grep -Fxq configure "$CONFIGURE_LOG"
+require_host() { :; }
+safe_config() { :; }
+nano() { echo editor >> "$CONFIGURE_LOG"; }
+apply_rules() { echo apply >> "$CONFIGURE_LOG"; }
+configure_rules
+test "$(tail -n2 "$CONFIGURE_LOG")" = $'editor\napply'
+interactive_session() { return 1; }
+offer_configuration
+test "$(wc -l < "$CONFIGURE_LOG")" = 3
+echo "PASS: configure-now choice, edit-before-apply, and noninteractive skip"
