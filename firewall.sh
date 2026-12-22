@@ -214,6 +214,8 @@ try:
         ssh = sys.argv[2].split()
         candidates = []
         print("Approved IPs and networks can access Plex TCP 32400 and the configured SSH port only.")
+        print("SSH remains enabled for approved addresses unless SSH_PORT=0 was deliberately set in advanced configuration from the VM console.")
+        print("If no address is approved, the firewall will not apply incomplete access rules.")
         if ssh:
             try:
                 if len(ssh) != 4:
@@ -224,6 +226,9 @@ try:
                     raise ValueError("Invalid SSH listener port")
                 net = ipaddress.ip_network(str(peer), strict=False)
                 print(f"Detected SSH client: {peer} (server port {ssh_port})")
+                if port != ssh_port:
+                    print(f"SSH detected on server TCP port {ssh_port}, but the saved firewall uses {port}.")
+                    print("Using the detected port updates the firewall allowlist, not the SSH server itself, and helps preserve this connection.")
                 if port != ssh_port and ask(f"Use detected SSH port {ssh_port} instead of {port} for approved addresses?", True):
                     port = ssh_port
                     if port_index is None:
@@ -293,13 +298,6 @@ try:
                 print("Invalid or unrestricted network; try again.")
                 continue
             add_address(net)
-        if not ssh and port and not (allowed["SSH_ALLOW"] or allowed["ALLOW"]):
-            if ask("No SSH addresses selected. Disable SSH access (console-only)?"):
-                port = 0
-                if port_index is None:
-                    lines.append("SSH_PORT=0")
-                else:
-                    lines[port_index] = "SSH_PORT=0"
         if ssh and len(ssh) == 4:
             try:
                 peer_net = ipaddress.ip_network(ssh[0], strict=False)
@@ -425,6 +423,11 @@ boot() {
     check_other_firewall
     if ! nft list table inet "$TABLE" >/dev/null 2>&1; then nft -f "$RULES"; fi
 }
+confirm_firewall_apply() {
+    local answer
+    read -r -p 'Apply these rules with a 120-second rollback timer? [Y/n] ' answer || return 1
+    [[ -z "$answer" || "${answer,,}" == y || "${answer,,}" == yes ]]
+}
 apply_rules() (
     require_host
     safe_config
@@ -476,8 +479,7 @@ apply_rules() (
     cat "$work/new.nft" >> "$work/transaction.nft"
     nft --check -f "$work/transaction.nft"
     echo "Only incoming traffic is filtered. Open a second SSH session and test Plex after applying."
-    read -r -p 'Apply these rules with a 120-second rollback timer? [y/N] ' answer
-    [[ "$answer" == y || "$answer" == Y ]] || return 0
+    confirm_firewall_apply || return 0
     cat > "$work/rollback.sh" <<'ROLLBACK'
 #!/usr/bin/env bash
 set -euo pipefail
