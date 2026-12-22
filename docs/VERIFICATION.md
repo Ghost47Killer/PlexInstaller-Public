@@ -11,14 +11,14 @@ The installer and generated manager parse as Bash. A non-root, disposable Linux 
 - Injected failure in both initial install and upgrade, restoring managed file contents and prior service state.
 - Exactly one expected primary signing key required, rejecting additional or wrong primary keys.
 
-- Online bootstrap checks dependency installation order and rejects a modified installer or optional firewall script before either executes.
+- Online bootstrap checks dependency installation order and rejects each modified download before executing it. Firewall selection and download occur only after successful Plex and NAS setup; choosing No or a failed core installation skips the firewall step.
 - Firewall rendering rejects invalid/unrestricted networks and an uncovered current SSH session; mocked rollback restores the previous table, and confirmed changes are preserved.
 
 Run `bash tests/run.sh` from the repository root to reproduce. The fake package manager does not prove the real Plex APT endpoint or installation. The tests do not start actual systemd services, mount CIFS, or establish live playback.
 
 ## Debian installation finding
 
-A real Debian installation successfully downloaded and verified PlexInstaller, installed the dependencies, verified the Plex APT repository, and downloaded Plex Media Server 1.43.6.11212. The vendor's pre-install check rejected the temporary full-service systemd mask and the installer reported successful managed-file rollback. The candidate now uses a transient systemd condition drop-in rather than a full-service mask. The regression fixture now models the vendor's full-override rejection, confirms the guard exists during simulated package install, and exercises rollback on both package-install and later failures. All local tests passed; the corrected real installation still needs to be retried.
+A real Debian installation successfully downloaded and verified PlexInstaller, installed the dependencies, verified the Plex APT repository, and downloaded Plex Media Server 1.43.6.11212. The vendor's pre-install check rejected the temporary full-service systemd mask and the installer reported successful managed-file rollback. The candidate now uses a transient systemd condition drop-in rather than a full-service mask. The regression fixture now models the vendor's full-override rejection, confirms the guard exists during simulated package install, and exercises rollback on both package-install and later failures. All local tests passed; the corrected fresh installation was reported working; NAS and firewall acceptance are still pending.
 
 ## Live acceptance before stable release
 
@@ -33,6 +33,6 @@ Use a disposable Debian systemd VM and an isolated SMB share (not production).
 
 Managed-file/service rollback is attempted on handled errors and INT/TERM. APT packages are not downgraded, and power loss/SIGKILL requires inspection and recovery from the root-only backup or VM snapshot. The installer reports rollback failures rather than claiming success. The NAS wizard runs after the core setup commits, so cancelled or failed initial NAS configuration leaves the manager installed and can be retried.
 
-Optional firewall acceptance: on a disposable Debian VM with console access, check real nftables syntax, client/SSH access from allowed networks, denied access from other addresses, IPv4/IPv6 DHCP/reboot behavior, timed rollback with no confirmation, successful apply and persistence across reboot, and disable. Existing firewall configurations must remain untouched. The local tests do not exercise real kernel nftables or a live SSH connection. The prompt tests cover choosing or skipping the optional firewall, explicit flags, the unattended skip default and the edit-before-apply sequence.
+Optional firewall acceptance: on a disposable Debian VM with console access, check real nftables syntax, client/SSH access from allowed networks, denied access from other addresses, IPv4/IPv6 DHCP/reboot behavior, timed rollback with no confirmation, successful apply and persistence across reboot, and disable. Existing firewall configurations must remain untouched. The local tests do not exercise real kernel nftables or a live SSH connection. The prompt tests cover firewall selection after successful core setup, skipping after core failure, choosing or skipping the optional firewall, explicit flags, the unattended skip default and the edit-before-apply sequence.
 
 Do not deploy to a production VM until these live tests pass.
