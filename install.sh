@@ -771,23 +771,108 @@ resume_recovery() {
     systemctl enable --now plex-nas.timer
 }
 
-skip_config() {
+# Apply NAS changes only after the user has supplied the new settings.
+# If a signal or error occurs during application, restore the previous config
+# and service state while the management lock is still held.
+prepare_nas_change() {
+    CONFIG_PREVIOUS_TIMER_ENABLED=$(systemctl is-enabled plex-nas.timer 2>/dev/null) || true
+    case "$CONFIG_PREVIOUS_TIMER_ENABLED" in
+        enabled|enabled-runtime|disabled) ;;
+        *) log "Unexpected recovery timer enablement; no settings changed."; return 1;;
+    esac
+    if systemctl is-active --quiet plex-nas.timer; then CONFIG_PREVIOUS_TIMER_ACTIVE=yes; fi
+    if systemctl is-active --quiet plexmediaserver.service; then CONFIG_PREVIOUS_PLEX_ACTIVE=yes; fi
+    if mountpoint -q "$MOUNT"; then
+        local mounted_source
+        mounted_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || return 1
+        if [[ "$mounted_source" != "$CONFIG_PREVIOUS_SOURCE" || "$CONFIG_PREVIOUS_ENABLED" != yes ]]; then
+            log "Unexpected mount at $MOUNT; no settings changed."
+            return 1
+        fi
+        CONFIG_PREVIOUS_MOUNTED=yes
+    fi
+    CONFIG_BACKUP=$(mktemp "$(dirname "$CONF")/.plex-nas-previous.XXXXXX") || return 1
+    cp -p -- "$CONF" "$CONFIG_BACKUP" || return 1
+    CONFIG_DIRTY=1
+    pause_recovery || return 1
+    if [[ "$CONFIG_PREVIOUS_MOUNTED" == yes ]]; then
+        while mountpoint -q "$MOUNT"; do
+            if timeout -k 5 30 umount "$MOUNT"; then break; fi
+            log "Existing NAS mount is busy."
+            if ! retry_or_skip_nas </dev/tty; then return 3; fi
+        done
+    fi
+    CONFIG_MOUNT_MOVED=1
+}
 
-    ENABLED=no
-    NAS_PASSWORD=""
-
-    save_config || return 1
-
+rollback_nas_change() {
+    local failed=0 mounted_source
     cleanup
     CRED=""
+    # Stop newly activated services before touching any candidate mount.
+    systemctl stop plex-nas.timer || failed=1
+    systemctl stop plex-nas.service || failed=1
+    systemctl stop plexmediaserver.service || failed=1
+    if [[ "$CONFIG_MOUNT_MOVED" == 1 ]] && mountpoint -q "$MOUNT"; then
+        mounted_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || mounted_source=""
+        if [[ "$mounted_source" == "$CONFIG_CANDIDATE_SOURCE" ]] &&
+           ! systemctl is-active --quiet plexmediaserver.service; then
+            timeout -k 5 30 umount "$MOUNT" || failed=1
+        else
+            log "Unexpected or busy mount during restoration; not unmounting it."
+            failed=1
+        fi
+    fi
+    if ! mv -fT -- "$CONFIG_BACKUP" "$CONF"; then
+        log "ERROR: Could not restore NAS settings. Previous configuration retained at $CONFIG_BACKUP."
+        return 1
+    fi
+    CONFIG_BACKUP=""
+    load_config || return 1
+    case "$CONFIG_PREVIOUS_TIMER_ENABLED" in
+        enabled) systemctl enable plex-nas.timer >/dev/null || failed=1;;
+        enabled-runtime) systemctl enable --runtime plex-nas.timer >/dev/null || failed=1;;
+        disabled) systemctl disable plex-nas.timer >/dev/null || failed=1;;
+    esac
+    if [[ "$CONFIG_PREVIOUS_ENABLED" == yes && "$CONFIG_PREVIOUS_MOUNTED" == yes ]]; then
+        # Never replace a foreign mount. connect_storage also verifies identity.
+        if ! verify_mount && ! connect_storage; then
+            log "Previous NAS settings restored, but storage is currently unavailable."
+            failed=1
+        fi
+    fi
+    if [[ "$CONFIG_PREVIOUS_PLEX_ACTIVE" == yes ]]; then
+        if verify_mount; then systemctl start plexmediaserver.service || failed=1
+        else log "Plex remains stopped until its original NAS is accessible."; failed=1; fi
+    fi
+    if [[ "$CONFIG_PREVIOUS_TIMER_ACTIVE" == yes ]]; then systemctl start plex-nas.timer || failed=1; fi
+    return "$failed"
+}
 
-    systemctl disable --now plex-nas.timer \
-        2>/dev/null || true
+finish_nas_change() {
+    local rc=$?
+    trap - EXIT
+    # A second interrupt must not interrupt the bounded restoration itself.
+    trap '' INT TERM HUP
+    if [[ "$CONFIG_DIRTY" == 1 && "$CONFIG_COMMITTED" == 0 ]]; then
+        if rollback_nas_change; then
+            log "Previous NAS settings and service state restored."
+        else
+            log "NAS restoration needs attention; run sudo plex-nas status."
+            rc=1
+        fi
+    elif [[ "$CONFIG_DIRTY" == 0 && "$rc" != 0 ]]; then
+        log "NAS configuration cancelled; previous settings and services unchanged."
+    fi
+    cleanup
+    if [[ -n "$CONFIG_BACKUP" && ( "$CONFIG_DIRTY" == 0 || "$CONFIG_COMMITTED" == 1 ) ]]; then
+        rm -f -- "$CONFIG_BACKUP"
+    fi
+    exit "$rc"
+}
 
-    log "Storage configuration skipped."
-    log "Automatic connection attempts disabled."
-    log "Run sudo plex-nas configure when ready."
-
+skip_config() {
+    log "Storage configuration skipped; previous NAS settings retained."
     return 0
 }
 
@@ -832,29 +917,29 @@ retry_or_skip_nas() {
     return 1
 }
 
-configure_storage() {
-
+configure_storage() (
+    CONFIG_DIRTY=0 CONFIG_COMMITTED=0 CONFIG_MOUNT_MOVED=0 CONFIG_BACKUP=""
+    CONFIG_PREVIOUS_TIMER_ACTIVE=no CONFIG_PREVIOUS_PLEX_ACTIVE=no CONFIG_PREVIOUS_MOUNTED=no
+    CONFIG_PREVIOUS_TIMER_ENABLED="" CONFIG_CANDIDATE_SOURCE=""
+    trap finish_nas_change EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
     load_config || return 1
-    pause_recovery || return 1
+    CONFIG_PREVIOUS_ENABLED="$ENABLED"
+    CONFIG_PREVIOUS_SOURCE="$SOURCE"
+    configure_storage_wizard
+)
 
-    while mountpoint -q "$MOUNT"; do
-        if timeout -k 5 30 umount "$MOUNT"; then break; fi
-        log "Existing NAS mount is busy."
-        if ! retry_or_skip_nas </dev/tty; then
-            skip_config
-            return $?
-        fi
-    done
-
-    ENABLED=no
-    save_config || return 1
+configure_storage_wizard() {
 
     echo
     echo "=========================================="
     echo "       STORAGE CONFIGURATION"
     echo "=========================================="
     echo "After a failed authentication or mount, choose Retry or Skip."
-    echo "Enter S to skip storage configuration."
+    echo "Enter S to skip storage configuration, or Ctrl+C to cancel."
+    echo "Current NAS settings stay in place until the new settings are ready."
     echo
 
     local ATTEMPT=0
@@ -1087,7 +1172,12 @@ configure_storage() {
             esac
 
             ENABLED=yes
-
+            validate_config || return 1
+            CONFIG_CANDIDATE_SOURCE="//$NAS_IP/$NAS_SHARE"
+            local change_rc=0
+            prepare_nas_change || change_rc=$?
+            if [[ "$change_rc" == 3 ]]; then skip_config; return $?; fi
+            (( change_rc == 0 )) || return "$change_rc"
             save_config || return 1
 
             echo
@@ -1099,6 +1189,7 @@ configure_storage() {
                     echo "PASS: Storage configuration successful."
                     resume_recovery || return 1
                     systemctl start --no-block plex-nas.service || return 1
+                    CONFIG_COMMITTED=1
                     return 0
                 fi
 
