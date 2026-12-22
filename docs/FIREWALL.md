@@ -23,6 +23,8 @@ The wizard suggests IPv4 networks only; manually entered IPv6 rules are supporte
 
 ### Reconfigure or apply changes (copy-ready)
 
+When reconfiguring, the manager first shows the **live access list** and saved configuration separately and asks `Modify existing firewall rules? [Y/n]`. Yes rescans active IPv4 interfaces and reoffers all detected and saved IPv4 entries. Approve all or decline the bulk choice and select entries individually; previously approved entries may be removed. An approved subnet also grants access to its member IPs. Explicit additional ports and manually configured IPv6 entries are preserved. If no addresses are approved, existing settings and live rules remain unchanged.
+
 To finish configuration later or change existing rules, run `sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall configure` to detect the current SSH client and interface networks, answer the guided prompts, then review/apply. From the VM console, if no SSH addresses are selected, the wizard offers explicit console-only mode. Passing this variable through sudo preserves the SSH client information. For advanced manual changes, run:
 
 ```bash
@@ -31,7 +33,7 @@ sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall preview &&
 sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall apply
 ```
 
-In Nano, save with Ctrl+O, Enter, then exit with Ctrl+X. Review the preview and answer `Apply these rules with a 120-second rollback timer? [Y/n]`. Pressing Enter temporarily applies the rules, but they will revert unless you explicitly type `KEEP` after testing. Apply validates the rules and starts a two-minute rollback timer. Keep the existing connection open and test a **new SSH connection** and Plex access before typing `KEEP`. If you do not confirm, the previous rules are restored and no permanent firewall rules are saved. After a successful rollback, choose R to retry configuration or S to skip. A failed rollback stops instead of offering an unsafe retry.
+In Nano, save with Ctrl+O, Enter, then exit with Ctrl+X. Review the preview and answer `Apply these rules with a 120-second rollback timer? [Y/n]`. Pressing Enter temporarily applies the rules, but they will revert unless you explicitly type `KEEP` (case-insensitive) after testing. Apply validates the rules and starts a two-minute rollback timer. Keep the existing connection open and test a **new SSH connection** and Plex access before typing `KEEP` (case-insensitive). If you do not confirm, the previous rules are restored and no permanent firewall rules are saved. After a successful rollback, `Retry firewall configuration? [Y/n]` defaults to Yes; No skips. A failed rollback stops instead of offering an unsafe retry.
 
 Check the active rules:
 
@@ -47,7 +49,7 @@ sudo plex-firewall disable
 
 Disable removes only the managed rules and keeps your allowlist file. Reapply with the same edit-and-apply procedure.
 
-The inbound policy allows loopback, established connections, essential ICMP/DHCP, TCP 32400 and the configured SSH port from approved ALLOW addresses (legacy service-specific allowlists retain their old scope). Other inbound traffic is dropped unless explicitly permitted by an additional source-specific TCP/UDP rule, including optional DLNA and discovery ports. Outbound traffic (NAS SMB, DNS, Plex and APT) is unchanged. [Plex port documentation](https://support.plex.tv/articles/201543147-what-network-ports-do-i-need-to-allow-through-my-firewall/). Existing nftables/legacy firewall rules or active/enabled firewall services cause the manager to refuse changes. Always test from a VM console or with a reliable Proxmox console available.
+The inbound policy allows loopback, established connections, essential ICMP/DHCP, TCP 32400 and the configured SSH port from approved ALLOW addresses (legacy service-specific allowlists retain their old scope). The normal review shows a readable IP/network and port list; `sudo plex-firewall preview` shows raw nftables rules. Other inbound traffic is dropped unless explicitly permitted by an additional source-specific TCP/UDP rule, including optional DLNA and discovery ports. Outbound traffic (NAS SMB, DNS, Plex and APT) is unchanged. [Plex port documentation](https://support.plex.tv/articles/201543147-what-network-ports-do-i-need-to-allow-through-my-firewall/). Existing nftables/legacy firewall rules or active/enabled firewall services cause the manager to refuse changes. Always test from a VM console or with a reliable Proxmox console available.
 
 ## Required and optional traffic
 
