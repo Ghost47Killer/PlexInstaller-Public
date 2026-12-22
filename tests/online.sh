@@ -121,8 +121,9 @@ installation_health() { return 4; }
 select_mode auto <<< 1; test "$SELECTED_MODE" = --repair
 select_mode --upgrade; test "$SELECTED_MODE" = --repair
 installation_health() { return 5; }
-if select_mode --repair; then exit 1; fi
-if select_mode --upgrade; then exit 1; fi
+select_mode --repair; test "$SELECTED_MODE" = --repair
+select_mode --upgrade; test "$SELECTED_MODE" = --repair
+select_mode auto <<< 1; test "$SELECTED_MODE" = --repair
 installation_health() { return 0; }
 rc=0
 select_mode auto <<< 0 || rc=$?
@@ -167,7 +168,7 @@ RECHECK_RESULT="$work/rechecked"
 installation_health() { echo "Health rechecked" > "$RECHECK_RESULT"; return 0; }
 download_and_run --repair
 test "$(cat "$RESULT_FILE")" = --repair
-test "$(cat "$FIREWALL_RESULT")" = $'setup\n--no-configure'
+test "$(cat "$FIREWALL_RESULT")" = repair
 test -f "$work/rechecked"
 rm -f "$FIREWALL_RESULT"
 printf '%s\n' '#!/bin/bash' 'exit 3' > "$fixture_path"
@@ -199,6 +200,10 @@ test "$(grep -c '^health$' "$work/session-health")" = 3
 FIXTURE_HEALTH=4 run_session_fixture auto $'1\n0'
 test "$(cat "$work/session-operations")" = --repair
 test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 2
+FIXTURE_HEALTH=5 FIXTURE_RESULT=5 run_session_fixture auto $'1\n0'
+test "$(cat "$work/session-operations")" = --repair
+test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 2
+grep -Fq 'Repair cannot safely resolve every review item' "$work/session-menu"
 run_session_fixture --upgrade $'1\n0'
 test "$(cat "$work/session-operations")" = --upgrade
 ! grep -q 'MANAGE PLEXINSTALLER' "$work/session-menu"
