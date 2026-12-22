@@ -11,6 +11,26 @@ PLEX_ALLOW=2001:db8:1::/64
 SSH_PORT=2222
 SSH_ALLOW=198.51.100.25
 CONFIG
+# Review should present addresses, not raw config keys or the SSH-port field.
+(
+    CONF="$work/display-config"
+    cat > "$CONF" <<'CONFIG'
+SSH_PORT=2222
+ALLOW=192.0.2.0/24
+ALLOW=198.51.100.25/32
+ALLOW_TCP=203.0.113.10/32 443
+PLEX_ALLOW=203.0.113.42/32
+CONFIG
+    require_host() { :; }
+    nft() { [[ "$*" == '-n list ruleset' ]]; }
+    show_active_access > "$work/display-summary"
+    grep -Fxq '  192.0.2.0/24' "$work/display-summary"
+    grep -Fxq '  198.51.100.25/32' "$work/display-summary"
+    grep -Fxq '  203.0.113.10/32 443 (additional TCP access)' "$work/display-summary"
+    grep -Fxq '  203.0.113.42/32 (Plex only; advanced)' "$work/display-summary"
+    ! grep -qE 'SSH_PORT=|ALLOW=' "$work/display-summary"
+)
+echo "PASS: saved firewall access displayed as addresses without SSH_PORT or raw configuration keys"
 SSH_CONNECTION='198.51.100.25 50000 192.0.2.5 2222' render_rules "$work/config" > "$work/rules"
 grep -Fq 'policy drop;' "$work/rules"
 grep -Fq 'ip saddr { 192.0.2.0/24 } tcp dport 32400 accept' "$work/rules"
