@@ -29,11 +29,11 @@ require_host() {
     [[ "$(ps -p 1 -o comm=)" == systemd ]] || { die "Run on a booted systemd VM."; return 1; }
 }
 dependencies() {
-    if ! command -v nft >/dev/null || ! command -v python3 >/dev/null || ! command -v nano >/dev/null; then
+    if ! command -v nft >/dev/null || ! command -v python3 >/dev/null || ! command -v nano >/dev/null || ! command -v ip >/dev/null; then
         apt-get update
-        apt-get install -y --no-install-recommends nftables python3 nano
+        apt-get install -y --no-install-recommends nftables python3 nano iproute2
     fi
-    command -v nft >/dev/null && command -v python3 >/dev/null && command -v nano >/dev/null
+    command -v nft >/dev/null && command -v python3 >/dev/null && command -v nano >/dev/null && command -v ip >/dev/null
 }
 safe_config() {
     [[ -f "$CONF" && ! -L "$CONF" && "$(stat -c %u "$CONF")" = 0 ]] || { die "Expected a regular root-owned $CONF."; return 1; }
@@ -45,6 +45,7 @@ import ipaddress, sys
 from pathlib import Path
 try:
     plex, ssh, port = [], [], 22
+    extra = []
     port_seen = False
     for no, raw in enumerate(Path(sys.argv[1]).read_text().splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
@@ -63,6 +64,14 @@ try:
             if net.prefixlen == 0:
                 raise ValueError(f"line {no}: unrestricted /0 allowlists are not permitted")
             (plex if key == "PLEX_ALLOW" else ssh).append(net)
+        elif key in ("ALLOW_TCP", "ALLOW_UDP"):
+            fields = value.split()
+            if len(fields) != 2 or not fields[1].isdecimal() or not 1 <= int(fields[1]) <= 65535:
+                raise ValueError(f"line {no}: expected IP/CIDR and one port (1-65535)")
+            net = ipaddress.ip_network(fields[0], strict=False)
+            if net.prefixlen == 0:
+                raise ValueError(f"line {no}: unrestricted /0 allowlists are not permitted")
+            extra.append((key[6:].lower(), net, int(fields[1])))
         else:
             raise ValueError(f"line {no}: unknown setting {key}")
     if not plex:
@@ -78,7 +87,7 @@ try:
         if len(fields) != 4:
             raise ValueError("Cannot validate current SSH session")
         peer = ipaddress.ip_address(fields[0])
-        if port != int(fields[3]) or not any(peer.version == n.version and peer in n for n in ssh):
+        if not (port == int(fields[3]) and any(peer.version == n.version and peer in n for n in ssh)) and not any(proto == "tcp" and listener == int(fields[3]) and peer.version == net.version and peer in net for proto, net, listener in extra):
             raise ValueError("Current SSH connection is not covered by SSH_ALLOW and SSH_PORT")
     print("""table inet plexinstaller {
     chain input {
@@ -95,6 +104,11 @@ try:
             normalized = sorted({str(n) for n in nets if n.version == family})
             if normalized:
                 print(f"        {label} saddr {{ {', '.join(normalized)} }} tcp dport {listener} accept")
+    for proto, listener in sorted({(proto, listener) for proto, _, listener in extra}):
+        for family, label in ((4, "ip"), (6, "ip6")):
+            normalized = sorted({str(n) for p, n, l in extra if p == proto and l == listener and n.version == family})
+            if normalized:
+                print(f"        {label} saddr {{ {', '.join(normalized)} }} {proto} dport {listener} accept")
     print("    }\n}")
 except (ValueError, OSError) as exc:
     print(f"Invalid firewall configuration: {exc}", file=sys.stderr)
@@ -118,10 +132,151 @@ check_other_firewall() {
     done
 }
 interactive_session() { [[ -t 0 && -t 1 ]]; }
+suggest_allowlist() {
+    # Keep the Python program on stdin and the operator's responses on fd 3.
+    python3 - "$CONF" "${SSH_CONNECTION:-}" 3<&0 <<'PY'
+import ipaddress, json, os, subprocess, sys, tempfile
+from pathlib import Path
+
+conf = Path(sys.argv[1])
+original = conf.read_text()
+lines = original.splitlines()
+allowed = {"PLEX_ALLOW": [], "SSH_ALLOW": []}
+port, port_index = 22, None
+try:
+    for index, line in enumerate(lines):
+        key, sep, value = line.split("#", 1)[0].partition("=")
+        if not sep:
+            continue
+        key, value = key.strip(), value.strip()
+        if key in allowed:
+            allowed[key].append(ipaddress.ip_network(value, strict=False))
+        elif key == "SSH_PORT":
+            if port_index is not None or not value.isdecimal() or not 0 <= int(value) <= 65535:
+                raise ValueError("Invalid SSH_PORT")
+            port, port_index = int(value), index
+except ValueError:
+    print("Existing configuration needs manual correction; opening editor.")
+    sys.exit(0)
+
+def ask(question, default=False):
+    print(question + (" [Y/n] " if default else " [y/N] "), end="", flush=True)
+    answer = responses.readline()
+    if not answer:
+        raise EOFError
+    return answer.strip().lower() in ({"", "y", "yes"} if default else {"y", "yes"})
+
+def covered(key, net):
+    return any(net.version == n.version and net.subnet_of(n) for n in allowed[key])
+
+def offer(key, net, label, default=False):
+    if covered(key, net):
+        print(f"{label}: {net} already allowed.")
+    elif ask(f"Allow {label} from {net}?", default):
+        lines.append(f"{key}={net}")
+        allowed[key].append(net)
+
+try:
+    with os.fdopen(3) as responses:
+        ssh = sys.argv[2].split()
+        if ssh:
+            try:
+                if len(ssh) != 4:
+                    raise ValueError("Invalid SSH_CONNECTION")
+                peer = ipaddress.ip_address(ssh[0])
+                ssh_port = int(ssh[3])
+                if not 1 <= ssh_port <= 65535 or ssh_port == 32400:
+                    raise ValueError("Invalid SSH listener port")
+                net = ipaddress.ip_network(str(peer), strict=False)
+                print(f"Detected SSH client: {peer} (server port {ssh_port})")
+                if port != ssh_port and ask(f"Set SSH_PORT to {ssh_port} instead of {port}?", True):
+                    port = ssh_port
+                    if port_index is None:
+                        lines.append(f"SSH_PORT={port}")
+                    else:
+                        lines[port_index] = f"SSH_PORT={port}"
+                if port == ssh_port:
+                    offer("SSH_ALLOW", net, f"SSH TCP {port}", True)
+                else:
+                    print("Warning: the configured SSH port differs from this session. Correct it before applying.")
+                offer("PLEX_ALLOW", net, "Plex TCP 32400")
+            except ValueError:
+                print("Could not validate the SSH client; enter the address manually.")
+        else:
+            print("No SSH client IP detected (console or missing SSH metadata).")
+        try:
+            raw = subprocess.check_output(["ip", "-j", "address", "show", "up", "scope", "global"], text=True, timeout=10)
+            interfaces = json.loads(raw)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            interfaces = []
+            print("Could not detect interface networks; enter them manually.")
+        seen = set()
+        for interface in interfaces:
+            name = interface.get("ifname", "")
+            if name == "lo":
+                continue
+            for addr in interface.get("addr_info", []):
+                if addr.get("scope") != "global":
+                    continue
+                try:
+                    local = ipaddress.ip_interface(f"{addr['local']}/{addr['prefixlen']}")
+                except (KeyError, ValueError):
+                    continue
+                net = local.network
+                if net.prefixlen == 0 or local.ip.is_loopback or local.ip.is_link_local or local.ip.is_multicast or local.ip.is_unspecified or net in seen:
+                    continue
+                seen.add(net)
+                print(f"Interface {name}: {local} (network {net})")
+                offer("PLEX_ALLOW", net, "Plex TCP 32400")
+                if port:
+                    offer("SSH_ALLOW", net, f"SSH TCP {port}")
+        while ask("Add another allowed IP or CIDR?"):
+            print("IP/CIDR: ", end="", flush=True)
+            value = responses.readline()
+            if not value:
+                raise EOFError
+            try:
+                net = ipaddress.ip_network(value.strip(), strict=False)
+                if net.prefixlen == 0:
+                    raise ValueError
+            except ValueError:
+                print("Invalid or unrestricted network; try again.")
+                continue
+            offer("PLEX_ALLOW", net, "Plex TCP 32400")
+            if port:
+                offer("SSH_ALLOW", net, f"SSH TCP {port}")
+        if ssh and len(ssh) == 4:
+            try:
+                peer_net = ipaddress.ip_network(ssh[0], strict=False)
+                if port != int(ssh[3]) or not covered("SSH_ALLOW", peer_net):
+                    print("Warning: current SSH connection is not included. Correct the allowlist before applying.")
+            except ValueError:
+                pass
+except EOFError:
+    print("\nInput ended; no suggested changes saved.")
+    sys.exit(1)
+
+updated = "\n".join(lines) + "\n"
+if updated != original:
+    if conf.read_text() != original:
+        print("Configuration changed during wizard; no suggested changes saved.", file=sys.stderr)
+        sys.exit(1)
+    fd, tmp = tempfile.mkstemp(prefix=".plex-firewall-", dir=conf.parent)
+    try:
+        with os.fdopen(fd, "w") as output:
+            output.write(updated)
+        os.replace(tmp, conf)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+PY
+}
+
 configure_rules() {
     require_host
     safe_config
     interactive_session || { die "Configure requires an interactive terminal."; return 1; }
+    suggest_allowlist
     nano "$CONF"
     safe_config
     apply_rules
@@ -161,6 +316,10 @@ SSH_PORT=22
 # SSH_ALLOW=198.51.100.25/32
 # SSH_ALLOW=2001:db8:2::25/128
 # SSH_PORT=0 is console-only; remove SSH_ALLOW entries if used.
+
+# Optional additional ports (one IP/CIDR and one port per line):
+# ALLOW_TCP=192.0.2.10/32 443
+# ALLOW_UDP=192.0.2.10/32 123
 CONFIG
         chmod 600 "$CONF"
     fi
