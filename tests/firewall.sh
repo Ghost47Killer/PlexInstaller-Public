@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+cd "$(dirname "$0")/.."
+source ./firewall.sh
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cat > "$work/config" <<'CONFIG'
+# Test-only addresses.
+PLEX_ALLOW=192.0.2.0/24
+PLEX_ALLOW=2001:db8:1::/64
+SSH_PORT=2222
+SSH_ALLOW=198.51.100.25
+CONFIG
+SSH_CONNECTION='198.51.100.25 50000 192.0.2.5 2222' render_rules "$work/config" > "$work/rules"
+grep -Fq 'policy drop;' "$work/rules"
+grep -Fq 'ip saddr { 192.0.2.0/24 } tcp dport 32400 accept' "$work/rules"
+grep -Fq 'ip6 saddr { 2001:db8:1::/64 } tcp dport 32400 accept' "$work/rules"
+grep -Fq 'ip saddr { 198.51.100.25/32 } tcp dport 2222 accept' "$work/rules"
+grep -Fq 'ct state established,related accept' "$work/rules"
+! grep -q 'hook output' "$work/rules"
+if SSH_CONNECTION='198.51.100.26 50000 192.0.2.5 2222' render_rules "$work/config" >/dev/null; then exit 1; fi
+if SSH_CONNECTION='198.51.100.25 50000 192.0.2.5 22' render_rules "$work/config" >/dev/null; then exit 1; fi
+printf '%s\n' 'PLEX_ALLOW=0.0.0.0/0' >> "$work/config"
+if render_rules "$work/config" >/dev/null; then exit 1; fi
+printf '%s\n' 'PLEX_ALLOW=192.0.2.0/24' 'SSH_PORT=22' > "$work/config"
+if render_rules "$work/config" >/dev/null; then exit 1; fi
+printf '%s\n' 'PLEX_ALLOW=192.0.2.1' 'SSH_PORT=0' > "$work/config"
+SSH_CONNECTION= render_rules "$work/config" > "$work/rules"
+! grep -q 'tcp dport 0 ' "$work/rules"
+echo "PASS: rendered allowlist, deny policy, invalid input and SSH safety"
+# Exercise the literal automatic rollback helper without touching the kernel.
+awk "/^    cat > .*<<'ROLLBACK'/ {inside=1;next} /^ROLLBACK$/ {inside=0} inside" firewall.sh > "$work/rollback.sh"
+mkdir "$work/bin" "$work/state"
+export MOCK_STATE="$work/state"
+cat > "$work/bin/nft" <<'MOCK'
+#!/usr/bin/env bash
+case "$1" in
+ list) test -f "$MOCK_STATE/live";;
+ -f) cp "$2" "$MOCK_STATE/applied";;
+ *) exit 1;;
+esac
+MOCK
+chmod +x "$work/bin/nft"
+export PATH="$work/bin:$PATH"
+touch "$work/state/live"
+printf 'table inet plexinstaller { }\n' > "$work/previous-live"
+bash "$work/rollback.sh" "$work"
+grep -Fxq 'delete table inet plexinstaller' "$work/state/applied"
+grep -Fxq 'table inet plexinstaller { }' "$work/state/applied"
+test -f "$work/rolled-back"
+rm "$work/state/applied" "$work/rolled-back" "$work/previous-live"
+touch "$work/confirmed"
+bash "$work/rollback.sh" "$work"
+test ! -e "$work/state/applied"
+echo "PASS: previous rules restored by rollback, confirmed rules retained"
+awk "/^        cat > .*<<'CONFIG'/ {inside=1;next} /^CONFIG$/ {inside=0} inside" firewall.sh > "$work/example"
+cmp "$work/example" config/plex-firewall.conf.example
+echo "PASS: documented example matches installed configuration"
