@@ -41,6 +41,11 @@ if retry_or_skip_nas <<< N; then exit 1; fi
 if retry_or_skip_nas <<< no; then exit 1; fi
 if retry_or_skip_nas </dev/null; then exit 1; fi
 echo "PASS: NAS retry Y/n; Enter retries, No and EOF skip"
+for answer in '' Y y YeS; do keep_current_storage_ip <<< "$answer"; done
+for answer in N n No; do rc=0; keep_current_storage_ip <<< "$answer" || rc=$?; test "$rc" = 1; done
+rc=0; keep_current_storage_ip </dev/null || rc=$?; test "$rc" = 3
+rc=0; keep_current_storage_ip <<< S || rc=$?; test "$rc" = 2
+echo "PASS: keep current NAS IP defaults to Yes; accepts both cases, No changes IP and EOF cancels"
 recover
 read -r next failures auth phase outage < "$STATE_FILE"
 assert test "$next" = 1060
