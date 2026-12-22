@@ -5,8 +5,10 @@ bash -n install.sh
 bash tests/recovery.sh
 bash tests/installer.sh
 bash tests/key.sh
+bash tests/apt-guard.sh
 bash tests/online.sh
 bash tests/firewall.sh
+bash tests/firewall-health.sh
 
 # Status labels are colored only in an interactive color-capable terminal.
 for file in install.sh firewall.sh install-online.sh; do
