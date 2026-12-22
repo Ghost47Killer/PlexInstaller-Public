@@ -34,14 +34,14 @@ From your normal sudo-enabled user on a disposable Debian VM, copy and run this 
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/6df7e386be9016959723f35e69c6af35e6db5165/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/eb0fffc4835f46e6ac5fe8e1e80f0f80dd05bd9d/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' '5d590adb73fac115a4785587fb7a0c4b13c601388f3c6ec5a85f6b1e9ff944b0' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' '10cc74b757867e8ac597658b9f2c201d7924c7bd158d065b13f14a0f1e9ac459' "$work/install-online.sh" | sha256sum -c -
   sudo bash "$work/install-online.sh" --install --with-firewall
 )
 ```
 
-The online installer downloads and checks the pinned PlexInstaller and optional firewall manager before executing either. The core installer installs Plex dependencies and verifies the vendor APT key. Omit `--with-firewall` to skip firewall manager setup, add `--no-configure` to configure the NAS later, or use `--upgrade` instead of `--install` for an existing managed installation. Setup does not activate firewall rules.
+The online installer downloads and checks the pinned PlexInstaller and optional firewall manager before executing either. The core installer installs Plex dependencies and verifies the vendor APT key. `--with-firewall` installs the optional manager; `--no-firewall` skips it. Without either flag, an interactive installation asks whether to include it (unattended defaults to skip). Add `--no-configure` to configure the NAS later, or use `--upgrade` instead of `--install` for an existing managed installation. At the end of firewall setup, answer Yes to open the allowlist and review/apply rules now, or No to configure later. Rules are activated only after explicit confirmation.
 
 A previous candidate temporarily masked the Plex service. Plex's package installer rejected that full service override. The current script uses a transient systemd condition instead and keeps it until the permanent storage gate is installed. If the prior attempt reported successful rollback, retry using the updated command above; do not manually remove other service overrides.
 
@@ -119,7 +119,7 @@ IPv4 and IPv6 are supported. A single IP without a prefix is treated as a single
 
 ### Edit and apply (copy-ready)
 
-Run this every time you want to add, remove or change an allowed IP:
+If you chose to skip the configure-now prompt, run `sudo plex-firewall configure` to open the file editor and then review/apply. Alternatively, run this every time you want to add, remove or change an allowed IP:
 
 ```bash
 sudo nano /etc/plex-firewall.conf &&
