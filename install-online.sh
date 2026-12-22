@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/c7fe1287e1a289648fbe08b64cbe2af3be4812c9/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/868fe925e2bf08f78bcc8b7cb4dd77c407d8862c/firewall.sh'
-FIREWALL_SHA256='e0bf0181d95b6a7798f3c9144a4525d52893d4c28278283e077ce7acab9c5611'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/02924aaf8fb152c240a2907cba4bdf8927eef066/firewall.sh'
+FIREWALL_SHA256='08ced196df0a7a39ac037cef683bc766f83efd58bf45d36d6429056561650a81'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
 INSTALL_SHA256='e15708531f0f8caaf17169e7803cfadd63649f7c98f8e2ed0c5f9af379eb841b'
