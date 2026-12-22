@@ -25,12 +25,12 @@ status_line() {
     printf '%s\n' "$2"
 }
 
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/b46e4d4500caba67d5af31cf535ecff0fb2bd07b/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/b7a635bdc742f4fa34f3a5cd4ac4972c78687cfb/firewall.sh'
-FIREWALL_SHA256='bcb2262fcd7a16d5c6ae8ff674b53f12a3b436078126b74e4e5665d984bf2aa1'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/d8616d895ad93c3f97f06b052c4307b9c2b11c5d/install.sh'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/632834d38bf305ee4f4ec825b2794c36a239f370/firewall.sh'
+FIREWALL_SHA256='18be49d3f5cceff6557b64c7868a73b6dc55e9e1b90053bc1e3265fce6444035'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='b9c97fbd31c5dd7ec216bdb644e1a632c54a412336350ef8ca5c7068a8d88b57'
+INSTALL_SHA256='51acc27e0907a7018d6362001570eaf90cf68eeee3cafa069751929a31086d9b'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -157,13 +157,13 @@ select_mode() {
         printf '  %-19s %s\n' '3) Uninstall' 'Remove Plex; optionally erase local data'
         printf '  %-19s %s\n' '4) Reset Plex' 'Erase local data; keep installation'
         printf '  %-19s %s\n\n' '0) Exit' 'Make no changes'
-        while read -r -p 'Choose an option [0]: ' answer; do
-            case "$answer" in
-                1|u|U) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; return 0; else echo "Manual review required before Update / Repair."; fi;;
-                2|r|R) SELECTED_MODE=--reconfigure; return 0;;
-                3) SELECTED_MODE=--uninstall; return 0;;
-                4) SELECTED_MODE=--reset; return 0;;
-                0|'') return 3;;
+        while read -e -r -p 'Choose an option [0]: ' answer; do
+            case "${answer,,}" in
+                1|u|update|repair) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; return 0; else echo "Manual review required before Update / Repair."; fi;;
+                2|r|reconfigure) SELECTED_MODE=--reconfigure; return 0;;
+                3|uninstall) SELECTED_MODE=--uninstall; return 0;;
+                4|reset) SELECTED_MODE=--reset; return 0;;
+                0|exit|'') return 3;;
                 *) echo 'Choose an available option.';;
             esac
         done
@@ -243,9 +243,8 @@ download_and_run() (
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     if [[ "$mode" == --reconfigure && " $* " != *' --no-configure '* ]]; then
-        local answer
         if online_interactive; then show_nas_summary; fi
-        if ! online_interactive || ! read -r -p 'Reconfigure NAS storage? [Y/n] ' answer || [[ -n "$answer" && "${answer,,}" != y && "${answer,,}" != yes ]]; then
+        if ! online_interactive || ! interactive_yes_no 'Reconfigure NAS storage? [Y/n] ' yes; then
             args+=(--no-configure)
         fi
     fi
@@ -298,6 +297,18 @@ download_and_run() (
 )
 
 online_interactive() { [[ -t 0 && -t 1 ]]; }
+interactive_yes_no() {
+    local prompt="$1" default="$2" answer
+    while read -e -r -p "$prompt" answer; do
+        case "${answer,,}" in
+            y|yes) return 0;;
+            n|no) return 1;;
+            '') [[ "$default" == yes ]]; return $?;;
+            *) echo "Please enter Y or N.";;
+        esac
+    done
+    return 1
+}
 select_firewall() {
     local answer prompt="${1:-Install and configure the optional Plex firewall? [Y/n] }" default="${2:-yes}"
     case "$FIREWALL_CHOICE" in
@@ -305,12 +316,7 @@ select_firewall() {
         no) WITH_FIREWALL=0;;
         ask)
             WITH_FIREWALL=0
-            if online_interactive && read -r -p "$prompt" answer; then
-                case "${answer,,}" in
-                    y|yes) WITH_FIREWALL=1;;
-                    '') if [[ "$default" == yes ]]; then WITH_FIREWALL=1; fi;;
-                esac
-            fi
+            if online_interactive && interactive_yes_no "$prompt" "$default"; then WITH_FIREWALL=1; fi
             ;;
     esac
 }
