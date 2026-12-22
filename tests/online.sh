@@ -28,7 +28,7 @@ apt-get() { printf '%s\n' "$*" >> "$ORDER_FILE"; }
 download_dependencies
 test "$(sed -n '1p' "$ORDER_FILE")" = update
 grep -Fxq 'install -y --no-install-recommends ca-certificates curl' "$ORDER_FILE"
-# With the optional firewall selected, verify BOTH files before execution.
+# The optional firewall is selected and verified only after core installation.
 printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$RESULT_FILE"' > "$fixture_path"
 printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$FIREWALL_RESULT"' > "$work/firewall-fixture"
 firewall_fixture="$work/firewall-fixture"
@@ -36,7 +36,7 @@ export FIREWALL_RESULT="$work/firewall-result"
 INSTALL_SHA256=$(sha256sum "$fixture_path" | cut -d ' ' -f1)
 FIREWALL_SHA256=$(sha256sum "$firewall_fixture" | cut -d ' ' -f1)
 FIREWALL_URL=https://example.invalid/firewall
-WITH_FIREWALL=1
+FIREWALL_CHOICE=yes
 curl() { case "$*" in *example.invalid/firewall*) cp "$firewall_fixture" "${@: -1}";; *) cp "$fixture_path" "${@: -1}";; esac; }
 download_and_run --install
 test "$(cat "$FIREWALL_RESULT")" = setup
@@ -47,9 +47,9 @@ set +e
 result=$?
 set -e
 test "$result" != 0
-test ! -e "$RESULT_FILE"
+test "$(cat "$RESULT_FILE")" = --install
 test ! -e "$FIREWALL_RESULT"
-echo "PASS: dependency-first bootstrap and optional firewall verified before either executes"
+echo "PASS: dependency-first bootstrap; tampered firewall rejected after successful core install"
 online_interactive() { return 0; }
 FIREWALL_CHOICE=ask
 select_firewall <<< y
@@ -67,3 +67,31 @@ online_interactive() { return 1; }
 select_firewall
 test "$WITH_FIREWALL" = 0
 echo "PASS: firewall install choice, explicit flags and unattended default"
+# Exercise the normal prompted path: selection happens after install returns.
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$RESULT_FILE"' > "$fixture_path"
+printf '%s\n' '#!/bin/bash' 'test -s "$RESULT_FILE"' 'printf "%s\n" "$@" > "$FIREWALL_RESULT"' > "$firewall_fixture"
+INSTALL_SHA256=$(sha256sum "$fixture_path" | cut -d ' ' -f1)
+FIREWALL_SHA256=$(sha256sum "$firewall_fixture" | cut -d ' ' -f1)
+rm -f "$RESULT_FILE" "$FIREWALL_RESULT"
+FIREWALL_CHOICE=ask
+online_interactive() { test -s "$RESULT_FILE" || { echo 'Firewall selected before Plex install' >&2; return 1; }; }
+download_and_run --install <<< y
+test "$(cat "$RESULT_FILE")" = --install
+test "$(cat "$FIREWALL_RESULT")" = setup
+rm -f "$RESULT_FILE" "$FIREWALL_RESULT"
+download_and_run --install <<< n
+test -s "$RESULT_FILE"
+test ! -e "$FIREWALL_RESULT"
+# A failed core installer must not enter the firewall step, even with an explicit yes.
+printf '%s\n' '#!/bin/bash' 'exit 42' > "$fixture_path"
+INSTALL_SHA256=$(sha256sum "$fixture_path" | cut -d ' ' -f1)
+FIREWALL_CHOICE=yes
+rm -f "$RESULT_FILE" "$FIREWALL_RESULT"
+set +e
+( download_and_run --install )
+result=$?
+set -e
+test "$result" = 42
+test ! -e "$FIREWALL_RESULT"
+echo "PASS: firewall prompt at end; skip and failed install paths"
+
