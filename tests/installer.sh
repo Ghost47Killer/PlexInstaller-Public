@@ -12,7 +12,7 @@ if [[ "${1:-}" != worker ]]; then
     # Exercise the exact confirmation routine used by the interactive entry point.
     (
         source "$script"
-        for answer in UNINSTALL uninstall UnInStAlL $'  UNINSTALL\r' $'\tuninstall\t'; do
+        for answer in UNINSTALL uninstall UnInStAlL $'  UNINSTALL\r' $'\tuninstall\t' $'\e[200~uninstall\e[201~\r'; do
             confirm_uninstall <<< "$answer"
         done
         for answer in '' Y 'uninstall now' 'no uninstall' 'uninstall; echo wrong'; do
@@ -26,6 +26,16 @@ if [[ "${1:-}" != worker ]]; then
         test "$rc" = 3
     )
     echo "PASS: exact uninstall confirmation accepts case, whitespace and pasted CR; ambiguous input and EOF cancel"
+    # A true controlling PTY, with stdin deliberately disconnected in the
+    # child, reproduces the sudo/SSH input boundary without touching the host.
+    for answer in UNINSTALL uninstall $'mistyped\nuninstall' $'\nuninstall'; do
+        result=$(printf '%s\n' "$answer" | script -qec "bash -c 'source \"$script\"; confirm_uninstall </dev/tty && echo CONFIRMATION_ACCEPTED' </dev/null" /dev/null)
+        grep -q CONFIRMATION_ACCEPTED <<< "$result"
+    done
+    result=$(printf 'cancel\n' | script -qec "bash -c 'source \"$script\"; confirm_uninstall </dev/tty || exit \$?' </dev/null" /dev/null) && exit 1 || test "$?" = 3
+    grep -q 'Uninstall cancelled' <<< "$result"
+    echo "PASS: interactive terminal confirmation via /dev/tty with redirected stdin, invalid or blank input retries and explicit cancel exits"
+
     for scenario in fresh upgrade rollback fresh-rollback package-failure uninstall uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
