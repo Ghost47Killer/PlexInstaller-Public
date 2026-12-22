@@ -455,7 +455,18 @@ show_active_access() {
     fi
     if [[ -f "$CONF" && ! -L "$CONF" ]]; then
         printf '\n%s\n%s\n' 'SAVED ACCESS LIST (may include unapplied changes)' '--------------------------------------------------'
-        awk -F= '/^[[:space:]]*(ALLOW|PLEX_ALLOW|SSH_ALLOW|ALLOW_TCP|ALLOW_UDP|SSH_PORT)[[:space:]]*=/ {print "  "$0}' "$CONF"
+        awk -F= '
+            {
+                key=$1; sub(/^[[:space:]]+/, "", key); sub(/[[:space:]]+$/, "", key)
+                value=substr($0,index($0,"=")+1); sub(/#.*/, "", value)
+                sub(/^[[:space:]]+/, "", value); sub(/[[:space:]]+$/, "", value)
+                if (key=="ALLOW" && value!="") print "  " value
+                else if (key=="PLEX_ALLOW" && value!="") print "  " value " (Plex only; advanced)"
+                else if (key=="SSH_ALLOW" && value!="") print "  " value " (SSH only; advanced)"
+                else if (key=="ALLOW_TCP" && value!="") print "  " value " (additional TCP access)"
+                else if (key=="ALLOW_UDP" && value!="") print "  " value " (additional UDP access)"
+            }
+        ' "$CONF"
     fi
     echo
 }
