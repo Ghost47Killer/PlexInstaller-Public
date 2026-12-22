@@ -12,6 +12,8 @@ Enter the NAS address and credentials in the interactive wizard. Read-only stora
 
 ## Change settings later
 
+Rerun the [main installer command](../README.md#install) and choose Reconfigure to see saved NAS settings, the current mount, and recovery/Plex service status before deciding whether to change them. The stored password is never shown.
+
 The root-only configuration file is `/etc/plex-nas.conf`. Open it with:
 
 ```bash
