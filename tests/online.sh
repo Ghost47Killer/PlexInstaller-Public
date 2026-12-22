@@ -54,9 +54,9 @@ test ! -e "$FIREWALL_RESULT"
 echo "PASS: dependency-first bootstrap; tampered firewall rejected after successful core install"
 online_interactive() { return 0; }
 FIREWALL_CHOICE=ask
-select_firewall <<< y
+select_firewall <<< YeS
 test "$WITH_FIREWALL" = 1
-select_firewall <<< n
+select_firewall <<< No
 test "$WITH_FIREWALL" = 0
 select_firewall <<< ""
 test "$WITH_FIREWALL" = 1
@@ -116,7 +116,7 @@ grep -Eq "^  1\) Update / Repair[[:space:]]+Update Debian, Plex and installer" "
 grep -Eq "^  3\) Uninstall[[:space:]]+Remove Plex; optionally erase local data" "$work/menu-preview"
 select_mode auto <<< 2; test "$SELECTED_MODE" = --reconfigure
 select_mode auto <<< 3; test "$SELECTED_MODE" = --uninstall
-select_mode auto <<< 4; test "$SELECTED_MODE" = --reset
+select_mode auto <<< ReSeT; test "$SELECTED_MODE" = --reset
 installation_health() { return 4; }
 select_mode auto <<< 1; test "$SELECTED_MODE" = --repair
 select_mode --upgrade; test "$SELECTED_MODE" = --repair
