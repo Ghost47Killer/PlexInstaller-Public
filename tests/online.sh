@@ -57,7 +57,7 @@ test "$WITH_FIREWALL" = 1
 select_firewall <<< n
 test "$WITH_FIREWALL" = 0
 select_firewall <<< ""
-test "$WITH_FIREWALL" = 1
+test "$WITH_FIREWALL" = 0
 select_firewall "Remove firewall? [y/N] " no <<< ""
 test "$WITH_FIREWALL" = 0
 select_firewall </dev/null
