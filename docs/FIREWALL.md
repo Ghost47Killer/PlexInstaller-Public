@@ -2,7 +2,7 @@
 
 ## Optional host firewall
 
-The optional manager is included when you select it during the one-time installation. Choose No at the configure-now prompt to leave the firewall disabled until you are ready. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
+The optional manager is included when you select it at the end of the one-time installation, after Plex and NAS setup. Choose No at the configure-now prompt to leave the firewall disabled until you are ready. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
 
 ### Add, remove or change allowed IPs
 
