@@ -137,7 +137,9 @@ rollback() {
         fi
     done
     if [[ "$MODE" == install ]] && [[ -d "$BASE/mnt/Plex" ]]; then
-        if findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
+        if [[ -L "$BASE/mnt" || -L "$BASE/mnt/Plex" ]]; then
+            echo "Unexpected symlink in mount path; not restoring its permissions." >&2; failed=1
+        elif findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
             echo "Mount now active; not modifying its directory." >&2; failed=1
         elif [[ "$MOUNT_EXISTED" == yes ]]; then
             chown "$MOUNT_OWNER" "$BASE/mnt/Plex" && chmod "$MOUNT_MODE" "$BASE/mnt/Plex" || failed=1
@@ -146,7 +148,8 @@ rollback() {
         fi
     fi
     if (( REPAIR_MOUNT_CREATED )) && [[ -d "$BASE/mnt/Plex" ]]; then
-        if findmnt -n -M /mnt/Plex >/dev/null 2>&1; then failed=1
+        if [[ -L "$BASE/mnt" || -L "$BASE/mnt/Plex" ]]; then failed=1
+        elif findmnt -n -M /mnt/Plex >/dev/null 2>&1; then failed=1
         else rmdir "$BASE/mnt/Plex" || failed=1; fi
     fi
     systemctl daemon-reload || failed=1
@@ -180,12 +183,16 @@ finish() {
         rollback || code=1
         (( code != 0 )) || code=1
     fi
+    if (( code != 0 && ${RESET_DATA_STARTED:-0} )); then echo "Note: erased Plex metadata cannot be restored by managed-file rollback." >&2; fi
     if [[ -n "$STAGE" ]]; then rm -rf -- "$STAGE"; fi
     exit "$code"
 }
 
 check_prerequisites() {
     local cmd path
+    if [[ -e "$BASE$CONF.transaction" || -L "$BASE$CONF.transaction" ]]; then
+        fail "Interrupted NAS configuration needs restoration. Run sudo plex-nas recover before changing the installation."; return 1
+    fi
     for cmd in systemctl findmnt flock stat install mktemp; do command -v "$cmd" >/dev/null || { fail "Missing required Debian base command: $cmd"; return 1; }; done
     [[ "$(ps -p 1 -o comm=)" == systemd ]] || { fail "Run on a booted Debian systemd VM."; return 1; }
     # Only these specific managed paths may be changed.
@@ -197,7 +204,7 @@ check_prerequisites() {
         fail "A previous installation startup guard remains. Review the interrupted installation before retrying."; return 1
     fi
     if systemctl is-active --quiet plex-nas-mount.service; then fail "Legacy mount service is active; stop and review it before migrating."; return 1; fi
-    if [[ "$MODE" == install && ( -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ) ]]; then fail "Unexpected /mnt/Plex path."; return 1; fi
+    if [[ "$MODE" == install && ( -L "$BASE/mnt" || -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ) ]]; then fail "Unexpected /mnt/Plex path."; return 1; fi
     # A legacy fstab/manual mount is not owned by this installer; don't erase or remount it.
     if [[ "$MODE" == install ]] && { findmnt -n -M /mnt/Plex >/dev/null 2>&1 || awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; }; then
         fail "/mnt/Plex already has a mount or fstab entry. Resolve it deliberately before initial setup."; return 1
@@ -277,6 +284,9 @@ health_check() {
         health_blocked "Unexpected Plex startup override or interrupted startup guard"
     fi
     printf '\n%s\n%s\n' 'NAS STORAGE & RECOVERY' '--------------------------------------------------'
+    if [[ -e "$BASE$CONF.transaction" || -L "$BASE$CONF.transaction" ]]; then
+        health_blocked "Interrupted NAS configuration; run sudo plex-nas recover"
+    fi
     if safe_owned_file "$CONF" && [[ "$(stat -c '%u:%a' "$BASE$CONF")" == '0:600' ]] && grep -Eq '^ENABLED=(yes|no)$' "$BASE$CONF" && grep -q '^NAS_IP=' "$BASE$CONF" && grep -q '^NAS_SHARE=' "$BASE$CONF"; then
         if bash "$STAGE/manager" validate-config >/dev/null 2>&1; then
             health_ok "Saved NAS settings"
@@ -291,7 +301,7 @@ health_check() {
     health_managed_file /etc/systemd/system/plex-nas.service 'ExecStart=/usr/local/sbin/plex-nas recover' "Recovery service"
     health_managed_file /etc/systemd/system/plex-nas.timer 'Unit=plex-nas.service' "Recovery timer"
     health_managed_file /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf 'ExecStartPre=+/usr/local/sbin/plex-nas check' "Plex startup protection"
-    if [[ -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ]]; then
+    if [[ -L "$BASE/mnt" || -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ]]; then
         health_blocked "Unexpected mount directory"
     elif awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; then
         health_blocked "Manual /mnt/Plex fstab entry"
@@ -334,6 +344,86 @@ ensure_plex_startup_guard() {
     systemctl daemon-reload
 }
 
+# Check the selected version against the signed Plex public repository index.
+# Do not silently prefer a different repository supplying the same package.
+verify_plex_candidate() {
+    local policy candidate digest
+    policy=$(LC_ALL=C apt-cache policy plexmediaserver) || return 1
+    candidate=$(awk '$1=="Candidate:" {print $2;exit}' <<< "$policy")
+    [[ -n "$candidate" && "$candidate" != '(none)' ]] ||
+        { fail "No Plex package candidate from the refreshed APT index."; return 1; }
+    if ! awk -v candidate="$candidate" '
+        $1=="***" {version=$2;next}
+        NF==2 && $2 ~ /^-?[0-9]+$/ {version=$1;next}
+        version==candidate && $1 ~ /^-?[0-9]+$/ {
+            if ($2 ~ /^https:\/\/repo\.plex\.tv\/deb\/?$/ && $3=="public/main") official=1
+            else if ($2!="/var/lib/dpkg/status") foreign=1
+        }
+        END {exit !(official&&!foreign)}' <<< "$policy"; then
+        fail "APT's Plex candidate is not exclusively available from the official public repository. Review APT sources and policy."; return 1
+    fi
+    digest=$(LC_ALL=C apt-cache show "plexmediaserver=$candidate" |
+        awk '$1=="SHA256:" {print $2}' | LC_ALL=C sort -u) || return 1
+    [[ "$digest" =~ ^[a-f0-9]{64}$ ]] ||
+        { fail "Cannot identify one verified Plex archive digest in APT's signed index."; return 1; }
+    PLEX_APPROVED_VERSION="$candidate"
+    PLEX_APPROVED_DIGEST="$digest"
+}
+
+# Debian owns package selection and locking. The simulation gives a useful early
+# warning; a temporary version-2 APT hook checks the actual dpkg plan under APT's
+# lock, without changing the system's package preferences or existing hooks.
+write_apt_guard() {
+    local protect_ssh=no
+    if [[ -n "${SSH_CONNECTION:-}" ]] || dependency_present openssh-server; then protect_ssh=yes; fi
+    printf '%s\n%s\n%s\n' "${PLEX_APPROVED_VERSION:-}" "${PLEX_APPROVED_DIGEST:-}" "$protect_ssh" > "$STAGE/apt-approved"
+    cat > "$STAGE/apt-guard" <<'APT_GUARD'
+#!/usr/bin/env bash
+set -euo pipefail
+mapfile -t approved < "$(dirname "$0")/apt-approved"
+[[ "${#approved[@]}" == 3 ]] || exit 1
+IFS= read -r header
+[[ "$header" == 'VERSION 2' ]] || { echo "PlexInstaller: unknown APT hook protocol; aborting." >&2; exit 1; }
+separator=no
+while IFS= read -r line; do
+    if [[ -z "$line" ]]; then separator=yes; break; fi
+done
+[[ "$separator" == yes ]] || { echo "PlexInstaller: incomplete APT hook input; aborting." >&2; exit 1; }
+while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -n "$line" ]] || continue
+    read -r package before direction after action <<< "$line"
+    [[ -n "$package" && -n "$before" && -n "$after" && -n "$action" &&
+       ( "$direction" == '<' || "$direction" == '>' || "$direction" == '=' ) ]] ||
+       { echo "PlexInstaller: malformed APT action; aborting." >&2; exit 1; }
+    package="${package%%:*}"
+    case "$action" in
+        '**REMOVE**'|'**PURGE**')
+            if [[ "$package" == plexmediaserver || ( "$package" == openssh-server && "${approved[2]}" == yes ) ]]; then
+                echo "PlexInstaller: actual APT transaction would remove $package; refusing." >&2; exit 1
+            fi
+            ;;
+        '**CONFIGURE**') ;;
+        *)
+            if [[ "$package" == plexmediaserver ]]; then
+                [[ -n "${approved[0]}" && "$after" == "${approved[0]}" && "${approved[1]}" =~ ^[a-f0-9]{64}$ && -f "$action" ]] ||
+                    { echo "PlexInstaller: unapproved Plex archive or version; refusing." >&2; exit 1; }
+                printf '%s  %s\n' "${approved[1]}" "$action" | sha256sum --check --status ||
+                    { echo "PlexInstaller: Plex archive differs from the signed repository candidate; refusing." >&2; exit 1; }
+            fi
+            ;;
+    esac
+done
+APT_GUARD
+    chmod 700 "$STAGE/apt-guard"
+}
+
+guarded_apt() {
+    write_apt_guard || return 1
+    DEBIAN_FRONTEND=noninteractive apt-get \
+        -o "DPkg::Pre-Install-Pkgs::=$STAGE/apt-guard" \
+        -o "DPkg::Tools::Options::$STAGE/apt-guard::Version=2" "$@"
+}
+
 install_dependencies() {
     export DEBIAN_FRONTEND=noninteractive
     # Never remove unrelated sources; package upgrades run separately.
@@ -355,12 +445,12 @@ install_dependencies() {
         done
         if (( ${#missing[@]} || ${#damaged[@]} )); then
             apt-get update --error-on=any
-            if (( ${#missing[@]} )); then apt-get install -y "${missing[@]}"; REPAIRED_PACKAGES=("${missing[@]}"); fi
-            if (( ${#damaged[@]} )); then apt-get install -y --reinstall "${damaged[@]}"; REINSTALLED_PACKAGES=("${damaged[@]}"); fi
+            if (( ${#missing[@]} )); then guarded_apt install -y "${missing[@]}"; REPAIRED_PACKAGES=("${missing[@]}"); fi
+            if (( ${#damaged[@]} )); then guarded_apt install -y --reinstall "${damaged[@]}"; REINSTALLED_PACKAGES=("${damaged[@]}"); fi
         fi
     else
         apt-get update --error-on=any
-        apt-get install -y ca-certificates curl gnupg cifs-utils smbclient netcat-openbsd nano util-linux iproute2
+        guarded_apt install -y ca-certificates curl gnupg cifs-utils smbclient netcat-openbsd nano util-linux iproute2
     fi
     # Verify exactly one primary key, not merely the first key in a bundle.
     curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://downloads.plex.tv/plex-keys/PlexSign.v2.key -o "$STAGE/plex.key"
@@ -370,14 +460,15 @@ install_dependencies() {
     printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' > "$STAGE/plex.list"
     publish_file "$STAGE/plex.list" /etc/apt/sources.list.d/plex.list 644
     apt-get update --error-on=any
+    verify_plex_candidate
     if ! package_installed || { [[ "$MODE" == repair ]] && ! plex_payload_present; }; then
         # Plex's pre-install script rejects /etc/systemd/system/plexmediaserver.service,
         # including the symlink created by a mask. Use a transient *condition* drop-in
         # instead: systemd skips activation without reporting a failed start job.
         # Keep the guard until our permanent storage check has been installed.
         ensure_plex_startup_guard
-        if package_installed; then apt-get install -y --reinstall plexmediaserver; PLEX_PACKAGE_ACTION=reinstalled
-        else apt-get install -y plexmediaserver; PLEX_PACKAGE_ACTION=restored; fi
+        if package_installed; then guarded_apt install -y --reinstall "plexmediaserver=$PLEX_APPROVED_VERSION"; PLEX_PACKAGE_ACTION=reinstalled
+        else guarded_apt install -y "plexmediaserver=$PLEX_APPROVED_VERSION"; PLEX_PACKAGE_ACTION=restored; fi
         if systemctl is-active --quiet plexmediaserver.service; then
             systemctl stop plexmediaserver.service
             fail "Plex started despite its installation guard; installation stopped."; return 1
@@ -437,7 +528,12 @@ fi
 # CONFIGURATION MANAGEMENT
 # ==========================================
 
+secure_config() {
+    [[ -f "$1" && ! -L "$1" && "$(stat -c '%u:%a' -- "$1")" == 0:600 ]]
+}
+
 load_config() {
+    local config_path="${1:-$CONF}"
 
     ENABLED=no
     NAS_IP=""
@@ -457,8 +553,8 @@ load_config() {
     ECHO_INTERVAL=10
     AUTH_BACKOFF_MAX=900
 
-    if [ ! -f "$CONF" ] || [ -L "$CONF" ]; then
-        log "Configuration file missing."
+    if ! secure_config "$config_path"; then
+        log "Configuration must be a regular root-owned file with mode 600."
         return 1
     fi
 
@@ -485,7 +581,7 @@ load_config() {
                 ;;
         esac
 
-    done < "$CONF"
+    done < "$config_path"
 
     SOURCE="//$NAS_IP/$NAS_SHARE"
     case "$ENABLED" in yes|no) ;; *) log "Invalid ENABLED value."; return 1;; esac
@@ -565,9 +661,9 @@ validate_config() {
 
 save_config() {
 
-    local TMP
+    local TMP destination="${1:-$CONF}"
 
-    TMP=$(mktemp /etc/.plex-nas.conf.XXXXXX) || return 1
+    TMP=$(mktemp "$(dirname "$destination")/.plex-nas.conf.XXXXXX") || return 1
 
     cat > "$TMP" <<EOF
 # ==========================================
@@ -619,8 +715,9 @@ AUTH_BACKOFF_MAX=$AUTH_BACKOFF_MAX
 EOF
     if [ "$?" -ne 0 ]; then rm -f -- "$TMP"; return 1; fi
 
-    chmod 600 "$TMP" && chown root:root "$TMP" && mv -f "$TMP" "$CONF" || { rm -f -- "$TMP"; return 1; }
+    chmod 600 "$TMP" && chown root:root "$TMP" && mv -fT "$TMP" "$destination" || { rm -f -- "$TMP"; return 1; }
 
+    sync -f "$(dirname "$destination")" || return 1
     log "Configuration saved."
 }
 
@@ -646,7 +743,29 @@ create_credentials() {
 
 # Mount identity and security options are checked separately from I/O health.
 # An incorrect or unsafe mount never qualifies for the transient failure grace.
+mount_path_safe() {
+    local parent mode
+    [[ "$(realpath -m -- "$MOUNT")" == "$(realpath -ms -- "$MOUNT")" ]] &&
+        [[ ! -e "$MOUNT" || -d "$MOUNT" ]] && [[ ! -L "$MOUNT" ]] || return 1
+    parent=$(dirname "$MOUNT")
+    [[ -d "$parent" && "$(stat -c %u -- "$parent")" == 0 ]] || return 1
+    mode=$(stat -c %a -- "$parent") || return 1
+    [[ "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 0022) == 0 ))
+}
+
+ensure_mount_target() {
+    mount_path_safe || { log "Unsafe mount path: $MOUNT"; return 1; }
+    mountpoint -q "$MOUNT" && return 1
+    if [[ ! -d "$MOUNT" ]]; then mkdir -- "$MOUNT" || return 1; fi
+    [[ "$(stat -c %u -- "$MOUNT")" == 0 ]] || return 1
+    local contents
+    contents=$(find "$MOUNT" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    [[ -z "$contents" ]] || { log "Refusing to hide local files at $MOUNT."; return 1; }
+    chmod 000 -- "$MOUNT"
+}
+
 mount_safe() {
+    mount_path_safe || return 1
     local current_source options flag
     current_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || return 1
     [ "$current_source" = "$SOURCE" ] || return 1
@@ -670,7 +789,8 @@ verify_mount() {
 
 connect_storage() {
 
-    load_config || return 1
+    mount_path_safe || return 1
+    load_config "${1:-$CONF}" || return 1
     validate_config || return 1
 
     if ! nc -z -w "$CONNECT_TIMEOUT" \
@@ -704,7 +824,7 @@ connect_storage() {
         fi
     fi
 
-    mkdir -p "$MOUNT" && chmod 000 "$MOUNT" || return 1
+    ensure_mount_target || return 1
 
     create_credentials || return 1
 
@@ -755,7 +875,9 @@ connect_storage() {
 
     log "Mount or permission verification failed."
 
-    timeout -k 5 30 umount "$MOUNT" || true
+    if mount_path_safe && [[ "$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE)" == "$SOURCE" ]]; then
+        timeout -k 5 30 umount "$MOUNT" || true
+    fi
 
     return 1
 }
@@ -765,12 +887,12 @@ pause_recovery() {
     systemctl stop plex-nas.timer || return 1
     systemctl stop plex-nas.service || return 1
     systemctl stop plexmediaserver.service || return 1
-    rm -f /run/plex-nas/state
+    rm -f "$STATE_FILE"
 }
 
 resume_recovery() {
 
-    rm -f /run/plex-nas/state
+    rm -f "$STATE_FILE"
     systemctl reset-failed plex-nas.service \
         2>/dev/null || true
 
@@ -783,7 +905,39 @@ resume_recovery() {
 # Apply NAS changes only after the user has supplied the new settings.
 # If a signal or error occurs during application, restore the previous config
 # and service state while the management lock is still held.
+journal_path() { printf '%s.transaction' "$CONF"; }
+
+journal_valid() {
+    local dir
+    dir=$(journal_path)
+    [[ -d "$dir" && ! -L "$dir" && "$(stat -c '%u:%a' -- "$dir")" == 0:700 ]] &&
+        secure_config "$dir/previous.conf" && secure_config "$dir/candidate.conf" &&
+        secure_config "$dir/state"
+}
+
+publish_config() {
+    local source="$1" tmp
+    secure_config "$source" || return 1
+    tmp=$(mktemp "$(dirname "$CONF")/.plex-nas.conf.XXXXXX") || return 1
+    cp -p -- "$source" "$tmp" && mv -fT -- "$tmp" "$CONF" &&
+        sync -f "$(dirname "$CONF")" || { rm -f -- "$tmp"; return 1; }
+}
+
+clear_journal() {
+    local dir retired
+    dir=$(journal_path)
+    journal_valid || return 1
+    retired=$(mktemp -d "$(dirname "$CONF")/.plex-nas-finished.XXXXXX") || return 1
+    mv -T -- "$dir" "$retired" || return 1
+    sync -f "$(dirname "$CONF")" || return 1
+    rm -rf -- "$retired"
+}
+
 prepare_nas_change() {
+    local dir staged mounted_source
+    dir=$(journal_path)
+    [[ ! -e "$dir" && ! -L "$dir" ]] || return 1
+    mount_path_safe || return 1
     CONFIG_PREVIOUS_TIMER_ENABLED=$(systemctl is-enabled plex-nas.timer 2>/dev/null) || true
     case "$CONFIG_PREVIOUS_TIMER_ENABLED" in
         enabled|enabled-runtime|disabled) ;;
@@ -792,7 +946,6 @@ prepare_nas_change() {
     if systemctl is-active --quiet plex-nas.timer; then CONFIG_PREVIOUS_TIMER_ACTIVE=yes; fi
     if systemctl is-active --quiet plexmediaserver.service; then CONFIG_PREVIOUS_PLEX_ACTIVE=yes; fi
     if mountpoint -q "$MOUNT"; then
-        local mounted_source
         mounted_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || return 1
         if [[ "$mounted_source" != "$CONFIG_PREVIOUS_SOURCE" || "$CONFIG_PREVIOUS_ENABLED" != yes ]]; then
             log "Unexpected mount at $MOUNT; no settings changed."
@@ -800,10 +953,21 @@ prepare_nas_change() {
         fi
         CONFIG_PREVIOUS_MOUNTED=yes
     fi
-    CONFIG_BACKUP=$(mktemp "$(dirname "$CONF")/.plex-nas-previous.XXXXXX") || return 1
-    cp -p -- "$CONF" "$CONFIG_BACKUP" || return 1
+    staged=$(mktemp -d "$(dirname "$CONF")/.plex-nas-transaction.XXXXXX") || return 1
+    cp -p -- "$CONF" "$staged/previous.conf" &&
+        save_config "$staged/candidate.conf" &&
+        printf '%s %s %s %s\n' "$CONFIG_PREVIOUS_TIMER_ENABLED" "$CONFIG_PREVIOUS_TIMER_ACTIVE" \
+           "$CONFIG_PREVIOUS_PLEX_ACTIVE" "$CONFIG_PREVIOUS_MOUNTED" > "$staged/state" &&
+        sync -f "$staged" &&
+        mv -T -- "$staged" "$dir" && sync -f "$(dirname "$CONF")" ||
+        { rm -rf -- "$staged"; return 1; }
     CONFIG_DIRTY=1
-    pause_recovery || return 1
+    # Keep the timer active across a hard crash. Its recovery job cannot
+    # mutate anything while the management lock is held.
+    systemctl enable --now plex-nas.timer || return 1
+    systemctl stop plex-nas.service || return 1
+    systemctl stop plexmediaserver.service || return 1
+    rm -f "$STATE_FILE"
     if [[ "$CONFIG_PREVIOUS_MOUNTED" == yes ]]; then
         while mountpoint -q "$MOUNT"; do
             if timeout -k 5 30 umount "$MOUNT"; then break; fi
@@ -811,57 +975,70 @@ prepare_nas_change() {
             if ! retry_or_skip_nas </dev/tty; then return 3; fi
         done
     fi
-    CONFIG_MOUNT_MOVED=1
+    # Mark that the next mount may be the candidate even when both share paths match.
+    printf 'candidate\n' > "$dir/mount-phase" && sync -f "$dir"
 }
 
 rollback_nas_change() {
-    local failed=0 mounted_source
+    local dir failed=0 mounted_source previous_source candidate_source
     cleanup
     CRED=""
-    # Stop newly activated services before touching any candidate mount.
-    systemctl stop plex-nas.timer || failed=1
-    systemctl stop plex-nas.service || failed=1
-    systemctl stop plexmediaserver.service || failed=1
-    if [[ "$CONFIG_MOUNT_MOVED" == 1 ]] && mountpoint -q "$MOUNT"; then
-        mounted_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || mounted_source=""
-        if [[ "$mounted_source" == "$CONFIG_CANDIDATE_SOURCE" ]] &&
-           ! systemctl is-active --quiet plexmediaserver.service; then
-            timeout -k 5 30 umount "$MOUNT" || failed=1
+    dir=$(journal_path)
+    journal_valid || { log "Unsafe or incomplete NAS recovery journal; manual review required."; return 1; }
+    read -r CONFIG_PREVIOUS_TIMER_ENABLED CONFIG_PREVIOUS_TIMER_ACTIVE CONFIG_PREVIOUS_PLEX_ACTIVE CONFIG_PREVIOUS_MOUNTED < "$dir/state" || return 1
+    case "$CONFIG_PREVIOUS_TIMER_ENABLED" in enabled|enabled-runtime|disabled) ;; *) return 1;; esac
+    for value in "$CONFIG_PREVIOUS_TIMER_ACTIVE" "$CONFIG_PREVIOUS_PLEX_ACTIVE" "$CONFIG_PREVIOUS_MOUNTED"; do
+        case "$value" in yes|no) ;; *) return 1;; esac
+    done
+    load_config "$dir/candidate.conf" || return 1
+    candidate_source="$SOURCE"
+    load_config "$dir/previous.conf" || return 1
+    previous_source="$SOURCE"
+    CONFIG_PREVIOUS_ENABLED="$ENABLED"
+    if [[ "${1:-}" != recover ]]; then systemctl stop plex-nas.service || return 1; fi
+    systemctl stop plexmediaserver.service || return 1
+    # Old settings remain authoritative even if an interrupted commit
+    # had already published the verified candidate.
+    publish_config "$dir/previous.conf" || return 1
+    mount_path_safe || return 1
+    if mountpoint -q "$MOUNT"; then
+        mounted_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || return 1
+        if [[ ! -e "$dir/mount-phase" && "$CONFIG_PREVIOUS_MOUNTED" == yes && "$mounted_source" == "$previous_source" ]] && verify_mount; then
+            :
+        elif [[ "$mounted_source" == "$candidate_source" ]] ||
+             [[ "$CONFIG_PREVIOUS_MOUNTED" == yes && "$mounted_source" == "$previous_source" ]]; then
+            timeout -k 5 30 umount "$MOUNT" || return 1
         else
-            log "Unexpected or busy mount during restoration; not unmounting it."
-            failed=1
+            log "Unexpected mount during NAS recovery; refusing to unmount."
+            return 1
         fi
     fi
-    if ! mv -fT -- "$CONFIG_BACKUP" "$CONF"; then
-        log "ERROR: Could not restore NAS settings. Previous configuration retained at $CONFIG_BACKUP."
-        return 1
-    fi
-    CONFIG_BACKUP=""
-    load_config || return 1
-    case "$CONFIG_PREVIOUS_TIMER_ENABLED" in
-        enabled) systemctl enable plex-nas.timer >/dev/null || failed=1;;
-        enabled-runtime) systemctl enable --runtime plex-nas.timer >/dev/null || failed=1;;
-        disabled) systemctl disable plex-nas.timer >/dev/null || failed=1;;
-    esac
-    if [[ "$CONFIG_PREVIOUS_ENABLED" == yes && "$CONFIG_PREVIOUS_MOUNTED" == yes ]]; then
-        # Never replace a foreign mount. connect_storage also verifies identity.
+    if [[ "$CONFIG_PREVIOUS_MOUNTED" == yes ]]; then
         if ! verify_mount && ! connect_storage; then
-            log "Previous NAS settings restored, but storage is currently unavailable."
-            failed=1
+            log "Previous NAS settings restored, but storage is unavailable; recovery will retry."
+            return 1
         fi
     fi
+    case "$CONFIG_PREVIOUS_TIMER_ENABLED" in
+        enabled) systemctl enable plex-nas.timer >/dev/null || return 1;;
+        enabled-runtime) systemctl enable --runtime plex-nas.timer >/dev/null || return 1;;
+        disabled) systemctl disable plex-nas.timer >/dev/null || return 1;;
+    esac
+    # Permit the verified original config during Plex ExecStartPre only.
+    printf 'restored\n' > "$dir/restored" && sync -f "$dir" || return 1
     if [[ "$CONFIG_PREVIOUS_PLEX_ACTIVE" == yes ]]; then
         if verify_mount; then systemctl start plexmediaserver.service || failed=1
         else log "Plex remains stopped until its original NAS is accessible."; failed=1; fi
     fi
-    if [[ "$CONFIG_PREVIOUS_TIMER_ACTIVE" == yes ]]; then systemctl start plex-nas.timer || failed=1; fi
-    return "$failed"
+    if [[ "$CONFIG_PREVIOUS_TIMER_ACTIVE" == yes ]]; then systemctl start plex-nas.timer || failed=1
+    else systemctl stop plex-nas.timer || failed=1; fi
+    (( failed == 0 )) && clear_journal || return 1
+    return 0
 }
 
 finish_nas_change() {
     local rc=$?
     trap - EXIT
-    # A second interrupt must not interrupt the bounded restoration itself.
     trap '' INT TERM HUP
     if [[ "$CONFIG_DIRTY" == 1 && "$CONFIG_COMMITTED" == 0 ]]; then
         if rollback_nas_change; then
@@ -874,9 +1051,6 @@ finish_nas_change() {
         log "NAS configuration cancelled; previous settings and services unchanged."
     fi
     cleanup
-    if [[ -n "$CONFIG_BACKUP" && ( "$CONFIG_DIRTY" == 0 || "$CONFIG_COMMITTED" == 1 ) ]]; then
-        rm -f -- "$CONFIG_BACKUP"
-    fi
     exit "$rc"
 }
 
@@ -953,7 +1127,7 @@ keep_current_storage_ip() {
 }
 
 configure_storage() (
-    CONFIG_DIRTY=0 CONFIG_COMMITTED=0 CONFIG_MOUNT_MOVED=0 CONFIG_BACKUP=""
+    CONFIG_DIRTY=0 CONFIG_COMMITTED=0
     CONFIG_PREVIOUS_TIMER_ACTIVE=no CONFIG_PREVIOUS_PLEX_ACTIVE=no CONFIG_PREVIOUS_MOUNTED=no
     CONFIG_PREVIOUS_TIMER_ENABLED="" CONFIG_CANDIDATE_SOURCE=""
     trap finish_nas_change EXIT
@@ -977,7 +1151,7 @@ configure_storage_wizard() {
     echo "Current NAS settings stay in place until the new settings are ready."
     echo
 
-    local ATTEMPT=0
+    local ATTEMPT=0 return_auth=0
     local INPUT
     local DISCOVERY
     local DISCOVERY_RC
@@ -1188,18 +1362,18 @@ configure_storage_wizard() {
             prepare_nas_change || change_rc=$?
             if [[ "$change_rc" == 3 ]]; then skip_config; return $?; fi
             (( change_rc == 0 )) || return "$change_rc"
-            save_config || return 1
-
             echo
             echo "===== MOUNTING STORAGE ====="
 
             while true; do
-                if connect_storage; then
+                if connect_storage "$(journal_path)/candidate.conf"; then
+                    publish_config "$(journal_path)/candidate.conf" || return 1
                     echo
                     echo "PASS: Storage configuration successful."
                     resume_recovery || return 1
-                    systemctl start --no-block plex-nas.service || return 1
+                    clear_journal || return 1
                     CONFIG_COMMITTED=1
+                    systemctl start --no-block plex-nas.service || return 1
                     return 0
                 fi
 
@@ -1295,6 +1469,33 @@ recover() {
         mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 }
 
+restart_storage() {
+    load_config || return 1
+    validate_config || return 1
+
+    mount_path_safe || return 1
+    if mountpoint -q "$MOUNT" &&
+       [[ "$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE)" != "$SOURCE" ]]; then
+        log "Unexpected mount; refusing to unmount."
+        return 1
+    fi
+    # Leave the timer running: the management lease prevents overlapping
+    # recovery, and a busy mount must not disable future recovery.
+    WAS_PLEX_ACTIVE=no
+    if systemctl is-active --quiet plexmediaserver.service; then WAS_PLEX_ACTIVE=yes; fi
+    systemctl stop plex-nas.service || return 1
+    systemctl stop plexmediaserver.service || return 1
+    if mountpoint -q "$MOUNT" && ! timeout -k 5 30 umount "$MOUNT"; then
+        log "Mount is busy; recovery settings unchanged."
+        if [[ "$WAS_PLEX_ACTIVE" == yes ]] && verify_mount; then systemctl start plexmediaserver.service || true; fi
+        return 1
+    fi
+
+    resume_recovery || return 1
+
+    systemctl start --no-block plex-nas.service
+}
+
 # ==========================================
 # MANAGEMENT COMMANDS
 # ==========================================
@@ -1308,6 +1509,12 @@ case "${1:-help}" in
             [ "${1:-}" = recover ] && exit 0
             echo "Storage management is busy; retry shortly." >&2
             exit 1
+        fi
+        dir=$(journal_path)
+        if [[ -e "$dir" || -L "$dir" ]]; then
+            log "Restoring interrupted NAS configuration."
+            rollback_nas_change "$1" || exit 1
+            [[ "$1" != recover ]] || exit 0
         fi
         ;;
 esac
@@ -1328,8 +1535,9 @@ case "${1:-help}" in
         ;;
 
     edit)
-        "${EDITOR:-nano}" "$CONF"
-        chmod 600 "$CONF"
+        load_config || exit 1
+        "${EDITOR:-nano}" "$CONF" || exit 1
+        load_config || exit 1
 
         echo
         echo "Settings saved."
@@ -1337,6 +1545,10 @@ case "${1:-help}" in
         ;;
 
     check)
+        dir=$(journal_path)
+        if [[ -e "$dir" || -L "$dir" ]]; then
+            journal_valid && secure_config "$dir/restored" && cmp -s "$dir/previous.conf" "$CONF" || exit 1
+        fi
         load_config &&
         validate_config &&
         verify_mount
@@ -1354,7 +1566,7 @@ case "${1:-help}" in
 
         systemctl stop plex-nas.timer
         systemctl stop plex-nas.service
-        rm -f /run/plex-nas/state
+        rm -f "$STATE_FILE"
 
         connect_storage
         RESULT=$?
@@ -1371,22 +1583,7 @@ case "${1:-help}" in
         ;;
 
     restart)
-        load_config || exit 1
-        validate_config || exit 1
-
-        pause_recovery || exit 1
-
-        if mountpoint -q "$MOUNT"; then
-            if ! timeout -k 5 30 umount "$MOUNT"; then
-                echo "ERROR: Mount is busy."
-                echo "Recovery remains paused."
-                exit 1
-            fi
-        fi
-
-        resume_recovery
-
-        systemctl start --no-block plex-nas.service
+        restart_storage
         ;;
 
     start)
@@ -1403,6 +1600,7 @@ case "${1:-help}" in
         ;;
 
     stop)
+        load_config || exit 1
         systemctl disable --now plex-nas.timer
         pause_recovery
 
@@ -1430,6 +1628,10 @@ case "${1:-help}" in
 
         echo
         echo "===== STORAGE SETTINGS ====="
+        dir=$(journal_path)
+        if [[ -e "$dir" || -L "$dir" ]]; then
+            echo "Interrupted NAS configuration pending restoration."
+        fi
 
         if load_config; then
 
@@ -1632,6 +1834,8 @@ run_guest_package_upgrade() {
     echo "Updating packages inside this Debian guest. APT may install or remove dependencies."
     echo "Package upgrades cannot be automatically rolled back. No automatic reboot."
     apt-get update --error-on=any
+    PLEX_APPROVED_VERSION= PLEX_APPROVED_DIGEST=
+    if [[ "${2:-}" == plex ]]; then verify_plex_candidate; fi
     snapshot_packages > "$STAGE/packages-before"
     plan=$(LC_ALL=C apt-get -s dist-upgrade) || return 1
     # Do not let an upgrade turn this appliance into an uninstalled Plex server
@@ -1642,7 +1846,7 @@ run_guest_package_upgrade() {
         fail "APT would remove Plex or the active SSH server. Review package conflicts before updating."; return 1
     fi
     echo "Applying the APT package upgrade automatically (Yes)."
-    DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade
+    guarded_apt -y -o Dpkg::Options::=--force-confold dist-upgrade
     snapshot_packages > "$STAGE/packages-after"
 }
 upgrade_guest_packages() {
@@ -1654,7 +1858,7 @@ upgrade_guest_packages() {
        ! verify_plex_key "$BASE/etc/apt/keyrings/plexmediaserver.v2.gpg"; then
         fail "Official Plex repository or signing key is not valid; repair before package updates."; return 1
     fi
-    run_guest_package_upgrade 'DEBIAN AND PLEX PACKAGE UPDATES'
+    run_guest_package_upgrade 'DEBIAN AND PLEX PACKAGE UPDATES' plex
     package_installed && plex_payload_present || { fail "Plex is missing after the package upgrade."; return 1; }
     local pkg
     for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -1705,6 +1909,18 @@ report_package_changes() {
     fi
 }
 
+# Revalidate immediately before changing permissions, including after APT.
+prepare_installer_mount_target() {
+    local contents
+    [[ ! -L "$BASE/mnt" && ! -L "$BASE/mnt/Plex" &&
+       ( ! -e "$BASE/mnt/Plex" || -d "$BASE/mnt/Plex" ) ]] ||
+        { fail "Unexpected mount path; refusing to change ownership or permissions."; return 1; }
+    if findmnt -n -M /mnt/Plex >/dev/null 2>&1; then fail "Mount appeared during install."; return 1; fi
+    mkdir -p -- "$BASE/mnt/Plex"
+    contents=$(find "$BASE/mnt/Plex" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    [[ -z "$contents" ]] || { fail "Refusing to hide local files at /mnt/Plex."; return 1; }
+}
+
 apply_managed() {
     # Stop timer before recovery job to prevent a new invocation.
     local unit mount_contents
@@ -1716,16 +1932,14 @@ apply_managed() {
         run_guest_package_upgrade 'DEBIAN PACKAGE UPDATES'
         install_dependencies
         snapshot_packages > "$STAGE/packages-after"
-        mkdir -p "$BASE/mnt/Plex"
-        # Only an unmounted local directory may be secured.
-        findmnt -n -M /mnt/Plex >/dev/null 2>&1 && { fail "Mount appeared during install."; return 1; }
+        prepare_installer_mount_target
         chown root:root "$BASE/mnt/Plex"
         chmod 000 "$BASE/mnt/Plex"
         publish_file "$STAGE/config" "$CONF" 600
     elif [[ "$MODE" == repair ]]; then
         install_dependencies
         if [[ ! -d "$BASE/mnt/Plex" ]]; then
-            mkdir -p "$BASE/mnt/Plex"
+            prepare_installer_mount_target
             REPAIR_MOUNT_CREATED=1
             chown root:root "$BASE/mnt/Plex"
             chmod 000 "$BASE/mnt/Plex"
@@ -1845,18 +2059,57 @@ confirm_plex_data_reset() {
 }
 
 plex_mountinfo() { cat /proc/self/mountinfo; }
+# Inspect systemd's actual environment sources without sourcing or printing
+# credentials. Unknown/custom paths must be handled manually.
+plex_support_path_is_default() {
+    local env files line file value values
+    env=$(systemctl show --property=Environment --value plexmediaserver.service 2>/dev/null) || return 1
+    if [[ "$env" == *PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=* ]]; then
+        if [[ "$(grep -o 'PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=' <<< "$env" | wc -l)" != 1 ]] ||
+           [[ "$env " != *'PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support '* &&
+              "$env" != *'"PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support"'* &&
+              "$env " != *'PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application\x20Support '* ]]; then
+            return 1
+        fi
+    fi
+    files=$(systemctl show --property=EnvironmentFiles --value plexmediaserver.service 2>/dev/null) || return 1
+    # The native vendor unit may use /etc/default/plexmediaserver. Also check
+    # listed environment files; refuse unrecognized path syntax, rather than
+    # silently deleting the default directory of a customized installation.
+    local -a sources=("$BASE/etc/default/plexmediaserver")
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        if [[ "$line" =~ ^(/[^[:space:]]+)[[:space:]]+\(ignore_errors=(yes|no)\)$ ]]; then
+            file="${BASH_REMATCH[1]}"
+            if [[ "${BASH_REMATCH[2]}" == no && ! -f "$BASE$file" ]]; then return 1; fi
+            sources+=("$BASE$file")
+        else return 1; fi
+    done <<< "$files"
+    for file in "${sources[@]}"; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        [[ -f "$file" && -r "$file" ]] || return 1
+        # Any non-literal or non-default override needs manual assessment.
+        values=$(awk '/^[[:space:]]*(export[[:space:]]+)?PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR[[:space:]]*=/ {
+            sub(/^[^=]*=[[:space:]]*/, "PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR="); sub(/[[:space:]]+$/, ""); print }' "$file") || return 1
+        [[ -n "$values" ]] || continue
+        while IFS= read -r value; do
+            value="${value#*=}"
+            value="${value#\"}"; value="${value%\"}"
+            value="${value#\'}"; value="${value%\'}"
+            [[ "$value" == '/var/lib/plexmediaserver/Library/Application Support' ]] || return 1
+        done <<< "$values"
+    done
+}
 safe_plex_data_reset() {
     local data="$BASE$PLEX_DATA_PATH" path fstype mounted escaped environment
     for path in /var /var/lib /var/lib/plexmediaserver /var/lib/plexmediaserver/Library '/var/lib/plexmediaserver/Library/Application Support' "$PLEX_DATA_PATH"; do
         [[ ! -L "$BASE$path" && ( ! -e "$BASE$path" || -d "$BASE$path" ) ]] ||
             { fail "Unexpected or symlinked Plex data path; refusing to delete it."; return 1; }
     done
-    # A custom service path must be reviewed manually; never follow it.
-    environment=$(systemctl show --property=Environment --value plexmediaserver.service 2>/dev/null || true)
-    if [[ "$environment" == *PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=* &&
-          "$environment " != *'PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support '* &&
-          "$environment" != *'"PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support"'* ]]; then
-        fail "A custom Plex application-support path is configured; review before deleting local data."; return 1
+    # Check the running unit before removal. Afterwards, the path itself
+    # is revalidated, but a removed service no longer has environment metadata.
+    if package_installed && ! plex_support_path_is_default; then
+        fail "Cannot verify the standard Plex application-support path; review service environment and environment files before deleting local data."; return 1
     fi
     [[ -d "$data" ]] || return 0
     fstype=$(findmnt -n -T "$data" -o FSTYPE) || { fail "Could not verify the Plex data filesystem."; return 1; }
@@ -1882,6 +2135,7 @@ erase_local_plex_data() {
     fi
     local data="$BASE$PLEX_DATA_PATH"
     if [[ ! -d "$data" ]]; then status_line UNCHANGED ' No default local Plex data directory exists.'; return 0; fi
+    RESET_DATA_STARTED=1
     rm -rf --one-file-system -- "$data" || { fail "Could not fully remove local Plex data; review the path."; return 1; }
     [[ ! -e "$data" && ! -L "$data" ]] || { fail "Local Plex data remains; review manually."; return 1; }
     status_line REMOVED ' Local Plex server settings, identity, library database and metadata.'
@@ -2104,7 +2358,15 @@ main() {
         return 0
     fi
     stage_payload
-    if [[ "$MODE" == upgrade ]]; then validate_existing; fi
+    if [[ "$MODE" == upgrade ]]; then
+        # Recheck under the management lease even after a menu health check.
+        # Do not trust a prior check or the command-line route to overwrite files.
+        local upgrade_health=0
+        health_check > "$STAGE/upgrade-health" || upgrade_health=$?
+        if (( upgrade_health != 0 )); then cat "$STAGE/upgrade-health"; return "$upgrade_health"; fi
+        verify_managed_ownership
+        validate_existing
+    fi
     if [[ "$MODE" == repair ]]; then
         local health_rc=0
         health_check || health_rc=$?
