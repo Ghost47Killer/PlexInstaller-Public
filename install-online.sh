@@ -25,12 +25,12 @@ status_line() {
     printf '%s\n' "$2"
 }
 
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/18d4c107c4e7c25b46c0b48c6c34765519b39dbd/install.sh'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/3cc6c196e43ea948b1957b1dfdd0855946cbd7c0/install.sh'
 FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/b7a635bdc742f4fa34f3a5cd4ac4972c78687cfb/firewall.sh'
 FIREWALL_SHA256='bcb2262fcd7a16d5c6ae8ff674b53f12a3b436078126b74e4e5665d984bf2aa1'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='36246af8eecdd9ce0413a24d29fad3b12a2cb40b80d13500c530a22a951226c3'
+INSTALL_SHA256='ad3067dc32b2e492bf7abf2ccb9d660725b604927d5b851375968e6f519162fb'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -141,10 +141,10 @@ select_mode() {
         case "$requested" in
             --repair) (( health_rc != 5 )) || return 1; SELECTED_MODE="$requested"; return 0;;
             --upgrade) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; else echo "Manual review required before Update / Repair."; return 1; fi; return 0;;
-            --reconfigure|--uninstall) SELECTED_MODE="$requested"; return 0;;
+            --reconfigure|--uninstall|--reset) SELECTED_MODE="$requested"; return 0;;
             --install) echo 'PlexInstaller is already installed; rerun without --install for the menu.' >&2; return 1;;
         esac
-        online_interactive || { echo 'Existing installation: choose --upgrade, --reconfigure, --uninstall or --repair explicitly.' >&2; return 1; }
+        online_interactive || { echo 'Existing installation: choose --upgrade, --reconfigure, --uninstall, --reset or --repair explicitly.' >&2; return 1; }
         printf '\n%s\n%s\n' 'MANAGE PLEXINSTALLER' '=================================================='
         if (( health_rc == 0 )); then
             printf '  %-19s %s\n' '1) Update / Repair' 'Update Debian, Plex and installer; keep settings'
@@ -155,12 +155,14 @@ select_mode() {
         fi
         printf '  %-19s %s\n' '2) Reconfigure' 'Change NAS or firewall settings'
         printf '  %-19s %s\n' '3) Uninstall' 'Remove Plex; optionally erase local data'
+        printf '  %-19s %s\n' '4) Reset Plex' 'Erase local data; keep installation'
         printf '  %-19s %s\n\n' '0) Exit' 'Make no changes'
         while read -r -p 'Choose an option [0]: ' answer; do
             case "$answer" in
                 1|u|U) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; return 0; else echo "Manual review required before Update / Repair."; fi;;
                 2|r|R) SELECTED_MODE=--reconfigure; return 0;;
                 3) SELECTED_MODE=--uninstall; return 0;;
+                4) SELECTED_MODE=--reset; return 0;;
                 0|'') return 3;;
                 *) echo 'Choose an available option.';;
             esac
@@ -250,8 +252,9 @@ download_and_run() (
     download_verified "$INSTALL_URL" "$INSTALL_SHA256" "$work/install.sh"
     rc=0
     bash "$work/install.sh" "${args[@]}" || rc=$?
-    if (( rc == 3 )) && [[ "$mode" == --uninstall ]]; then return 0; fi
+    if (( rc == 3 )) && [[ "$mode" == --uninstall || "$mode" == --reset ]]; then return 0; fi
     (( rc == 0 )) || return "$rc"
+    if [[ "$mode" == --reset ]]; then return 0; fi
     if [[ "$mode" == --uninstall ]]; then
         if ! firewall_present; then return 0; fi
         select_firewall 'Remove the managed firewall too (stops its inbound filtering)? [Y/n] ' yes
@@ -333,7 +336,7 @@ manage_session() {
             --upgrade|--repair)
                 # download_and_run already printed a successful health recheck.
                 checked_health=0;;
-            --reconfigure) checked_health=;;
+            --reconfigure|--reset) checked_health=;;
             *) return 0;;
         esac
         # Never silently fall into a fresh install if managed settings disappear.
@@ -346,14 +349,14 @@ manage_session() {
 
 main() {
     if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-        echo "Usage: sudo bash install-online.sh [--install | --upgrade | --reconfigure | --uninstall | --repair] [--no-configure] [--with-firewall | --no-firewall]"
+        echo "Usage: sudo bash install-online.sh [--install | --upgrade | --reconfigure | --uninstall | --reset | --repair] [--no-configure] [--with-firewall | --no-firewall]"
         return 0
     fi
     local arg modes=0 requested=auto
     local -a install_args=()
     for arg in "$@"; do
         case "$arg" in
-            --install|--upgrade|--reconfigure|--uninstall|--repair) modes=$((modes+1)); requested="$arg";;
+            --install|--upgrade|--reconfigure|--uninstall|--reset|--repair) modes=$((modes+1)); requested="$arg";;
             --no-configure) install_args+=("$arg");;
             --with-firewall)
                 [[ "$FIREWALL_CHOICE" == ask ]] || { echo "Choose one firewall option." >&2; return 2; }
