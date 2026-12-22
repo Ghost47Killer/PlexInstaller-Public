@@ -33,9 +33,9 @@ From your normal sudo-enabled user on a disposable Debian VM, copy and run the w
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/33d551ecd3eff429f7e9a0d229fb40bd06e8f10b/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/93eb743d34334127a0c10f3bbbddfc887b94dd3c/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' '7ee4c04a6ad349a2152e8d85c41674b07866f6c20f246f114177de22028b246e' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' '4019dd2535325bb7aa771930438d04f2f27ca7928c69a64778f6c398b655c505' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
@@ -71,7 +71,7 @@ See [Plex's official installation guide](https://support.plex.tv/articles/200288
 
 Run the same installer command above again. The installer detects its managed configuration, performs a read-only health check grouped into Plex/system, NAS/recovery, firewall, and overall status, then offers:
 
-1. **Update / Repair:** the health check selects the appropriate operation automatically. Missing known components are repaired, and Debian's APT full upgrade updates the guest packages and Plex. Selecting Update / Repair automatically approves the ordinary APT transaction, including dependency-related removals. Package holds are respected. The script checks Plex’s installed version against the refreshed public APT candidate, reports new, updated and removed packages, then restores managed services and rechecks health. No automatic reboot. Unsafe files require manual review; package operations cannot be rolled back by the installer. See [Maintenance](MAINTENANCE.md).
+1. **Update / Repair:** the health check selects the appropriate operation automatically. Missing known components are repaired, and Debian's APT full upgrade updates the guest packages and Plex. Selecting Update / Repair automatically approves the ordinary APT transaction, including dependency-related removals. Package holds are respected. The script checks the public Plex candidate origin and its archive checksum, verifies the actual APT package actions under the package manager lock, reports new, updated and removed packages, then restores managed services and rechecks health. No automatic reboot. Unsafe files require manual review; package operations cannot be rolled back by the installer. See [Maintenance](MAINTENANCE.md).
 2. **Reconfigure:** view saved NAS settings and current mount/recovery status (never the password), or view current live firewall access, then choose whether to modify each (both default Yes when prompted), without reinstalling Plex.
 3. **Uninstall Plex:** stop Plex and managed recovery, disconnect the SMB mount, remove the Plex package without purging, remove managed local NAS configuration and services, and optionally remove the managed firewall (default Yes after the uninstall confirmation). The local Plex library database and server settings are retained by default. For a clean reinstall, answer Yes to the optional local data removal question (default No). This permanently removes the default server data directory, including the server identity and library metadata, but does not touch your remote NAS. Back up your library first. Confirm uninstall by typing `UNINSTALL` (case-insensitive).
 4. **Reset Plex:** stop Plex and remove only local server identity, settings, database and metadata after one explicit Yes confirmation (default No). Keep Plex installed, preserve NAS settings and firewall, and restart Plex when the configured storage is accessible.
