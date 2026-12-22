@@ -100,6 +100,8 @@ PY
                 test -f "$fixture/usr/local/sbin/plex-nas"
                 grep -qx 'ENABLED=no' "$fixture/etc/plex-nas.conf"
                 test -f "$fixture/apt-called"
+                test -f "$fixture/apt-upgraded"
+                test -f "$fixture/upgrade-before-plex"
                 test -f "$fixture/etc/systemd/system/plex-nas.timer"
                 test -f "$fixture/package-guard-checked"
                 test ! -e "$fixture/run/systemd/system/plexmediaserver.service.d/00-plexinstaller-install-guard.conf"
@@ -275,7 +277,8 @@ dpkg-query() {
     local version=1.0
     [[ ! -f "$BASE/apt-upgraded" ]] || version=2.0
     if [[ "$*" == *'${binary:Package}'* ]]; then
-        printf '%s\t%s\tinstalled\n' plexmediaserver "$version" curl "$version"
+        if [[ -f "$BASE/package-installed" ]]; then printf '%s\t%s\tinstalled\n' plexmediaserver "$version"; fi
+        printf '%s\t%s\tinstalled\n' curl "$version"
         if [[ "$scenario" == upgrade-removals* && ! -f "$BASE/apt-upgraded" ]]; then printf 'obsolete-package\t1.0\tinstalled\n'; fi
     elif [[ "${*: -1}" == plexmediaserver ]]; then printf '%s' "$version"
     else return 1; fi
@@ -292,7 +295,10 @@ apt-get() {
             upgrade-protect-plex) printf 'Remv plexmediaserver [1.0]\n';;
         esac
     elif [[ "${*: -1}" == dist-upgrade ]]; then
-        [[ -f "$BASE$INSTALL_GUARD" ]] || return 102
+        if [[ "$MODE" == install ]]; then
+            [[ ! -e "$BASE/package-installed" ]] || return 102
+            touch "$BASE/upgrade-before-plex"
+        else [[ -f "$BASE$INSTALL_GUARD" ]] || return 102; fi
         [[ "$*" == '-y -o Dpkg::Options::=--force-confold dist-upgrade' ]] || return 103
         [[ "$scenario" != upgrade-apt-failure ]] || return 100
         touch "$BASE/apt-upgraded"
@@ -315,6 +321,7 @@ apt-get() {
         [[ "$condition" == "$STAGE/allow-plex-start" && ! -e "$condition" ]] || return 102
         touch "$BASE/package-guard-checked"
         [[ "$scenario" != package-failure ]] || return 100
+        if [[ "$MODE" == install ]]; then [[ -f "$BASE/upgrade-before-plex" ]] || return 104; fi
         touch "$BASE/package-installed"
         mkdir -p "$BASE/usr/lib/plexmediaserver" "$BASE/usr/lib/systemd/system"
         touch "$BASE/usr/lib/plexmediaserver/Plex Media Server" "$BASE/usr/lib/systemd/system/plexmediaserver.service"
@@ -450,6 +457,10 @@ else
         report_managed_changes > "$BASE/change-report"
         grep -Fq "[PRESERVED] NAS settings (unchanged)" "$BASE/change-report"
         grep -Fq "[UPDATED]  NAS management command" "$BASE/change-report"
+    elif [[ "$MODE" == install ]]; then
+        report_package_changes > "$BASE/change-report"
+        grep -Fq "[CREATED] plexmediaserver" "$BASE/change-report"
+        grep -Fq "[UPDATED] curl" "$BASE/change-report"
     fi
     COMMITTED=1
 fi
