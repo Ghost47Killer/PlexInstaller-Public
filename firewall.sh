@@ -15,6 +15,7 @@ usage() {
     cat <<'HELP'
 Plex firewall manager
   sudo bash firewall.sh setup            Install manager and editable configuration
+  sudo plex-firewall configure           Edit allowlist and apply with rollback
   sudo plex-firewall preview             Validate and display the rules
   sudo plex-firewall apply               Apply with timed rollback and confirmation
   sudo plex-firewall status              Display active managed rules
@@ -28,11 +29,11 @@ require_host() {
     [[ "$(ps -p 1 -o comm=)" == systemd ]] || { die "Run on a booted systemd VM."; return 1; }
 }
 dependencies() {
-    if ! command -v nft >/dev/null || ! command -v python3 >/dev/null; then
+    if ! command -v nft >/dev/null || ! command -v python3 >/dev/null || ! command -v nano >/dev/null; then
         apt-get update
-        apt-get install -y --no-install-recommends nftables python3
+        apt-get install -y --no-install-recommends nftables python3 nano
     fi
-    command -v nft >/dev/null && command -v python3 >/dev/null
+    command -v nft >/dev/null && command -v python3 >/dev/null && command -v nano >/dev/null
 }
 safe_config() {
     [[ -f "$CONF" && ! -L "$CONF" && "$(stat -c %u "$CONF")" = 0 ]] || { die "Expected a regular root-owned $CONF."; return 1; }
@@ -116,6 +117,32 @@ check_other_firewall() {
         fi
     done
 }
+interactive_session() { [[ -t 0 && -t 1 ]]; }
+configure_rules() {
+    require_host
+    safe_config
+    interactive_session || { die "Configure requires an interactive terminal."; return 1; }
+    nano "$CONF"
+    safe_config
+    apply_rules
+}
+offer_configuration() {
+    local answer
+    if interactive_session &&
+        read -r -p 'Configure the Plex firewall now? [y/N] ' answer &&
+        [[ "$answer" == y || "$answer" == Y ]]; then
+        # A separate invocation retains fail-fast semantics inside the applying
+        # command; an optional firewall failure must not undo Plex installation.
+        if "$CMD" configure; then
+            echo "Firewall configuration finished."
+        else
+            echo "Firewall configuration did not complete. Review the output; configure later: sudo plex-firewall configure"
+        fi
+    else
+        echo "Configure later: sudo plex-firewall configure"
+    fi
+}
+
 setup() {
     require_host
     dependencies
@@ -166,6 +193,7 @@ UNIT
     echo "Edit: sudo nano $CONF"
     echo "Preview: sudo plex-firewall preview"
     echo "Apply: sudo plex-firewall apply"
+    offer_configuration
 }
 deactivate() {
     [[ -f "$RULES" && -f "$UNIT" ]] || { die "No managed firewall configuration."; return 1; }
@@ -267,6 +295,7 @@ ROLLBACK
 main() {
     case "${1:-help}" in
         setup) setup;;
+        configure) configure_rules;;
         preview) require_host; safe_config; render_rules "$CONF";;
         apply) apply_rules;;
         status) require_host; nft list table inet "$TABLE";;
