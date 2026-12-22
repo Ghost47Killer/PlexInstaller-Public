@@ -106,6 +106,12 @@ chmod +x "$work/bin/ip"
     SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\nn\ny\nn\nn'
     grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
     ! grep -q 'ALLOW=192.0.2.0/27' "$CONF"
+    # Decline bulk approval and accept each separate suggestion with Enter.
+    printf '%s\n' 'SSH_PORT=22' > "$CONF"
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\nn\n\n\nn' > "$work/individual-log"
+    grep -Fq 'Allow access from this network (192.0.2.0/27)? [Y/n]' "$work/individual-log"
+    grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
+    grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
     # Decline every suggestion on a console: nothing is changed.
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
     cp "$CONF" "$work/before"
