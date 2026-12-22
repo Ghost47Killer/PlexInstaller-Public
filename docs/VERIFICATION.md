@@ -16,6 +16,10 @@ The installer and generated manager parse as Bash. A non-root, disposable Linux 
 
 Run `bash tests/run.sh` from the repository root to reproduce. The fake package manager does not prove the real Plex APT endpoint or installation. The tests do not start actual systemd services, mount CIFS, or establish live playback.
 
+## Debian installation finding
+
+A real Debian installation successfully downloaded and verified PlexInstaller, installed the dependencies, verified the Plex APT repository, and downloaded Plex Media Server 1.43.6.11212. The vendor's pre-install check rejected the temporary full-service systemd mask and the installer reported successful managed-file rollback. The candidate now uses a transient systemd condition drop-in rather than a full-service mask. The regression fixture now models the vendor's full-override rejection, confirms the guard exists during simulated package install, and exercises rollback on both package-install and later failures. All local tests passed; the corrected real installation still needs to be retried.
+
 ## Live acceptance before stable release
 
 Use a disposable Debian systemd VM and an isolated SMB share (not production).
