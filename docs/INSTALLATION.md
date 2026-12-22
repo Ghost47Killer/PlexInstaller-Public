@@ -21,7 +21,7 @@ On a clean VM, the script installs dependencies, verifies the Plex APT signing k
 
 At the NAS wizard, supply the storage address and credentials or enter **S** to skip. NAS access defaults to read-only. If you skip, Plex remains stopped until the NAS is configured. To configure it later, follow the [NAS setup guide](NAS.md).
 
-**At the end**, after Plex and the NAS wizard finish, the installer asks whether to install the optional firewall manager. The prompt defaults to Yes in an interactive session (unattended setup does not install the optional firewall). If you choose Yes, it detects your current SSH client and the VM's active IPv4 interface networks, shows all detected addresses and asks whether to approve the entire list (Yes by default) or choose addresses individually. An approved address gets access to Plex and the configured SSH port only. The proposed rules still require explicit apply confirmation. No text editor is required. See the [firewall guide](FIREWALL.md).
+**At the end**, after Plex and the NAS wizard finish, the installer asks whether to install the optional firewall manager. The initial firewall prompt defaults to No. If you choose Yes, it detects your current SSH client and the VM's active IPv4 interface networks, shows all detected addresses and asks whether to approve the entire list (Yes by default) or choose addresses individually (each address approval also defaults to Yes). An approved address gets access to Plex and the configured SSH port only. The proposed rules still require explicit apply confirmation. No text editor is required. See the [firewall guide](FIREWALL.md).
 
 ## Existing installation
 
