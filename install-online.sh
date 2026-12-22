@@ -133,9 +133,10 @@ installation_health() (
 
 SELECTED_MODE=
 select_mode() {
-    local requested="$1" answer health_rc=0
+    local requested="$1" answer health_rc=0 checked_health="${2:-}"
     if managed_installation; then
-        installation_health || health_rc=$?
+        if [[ "$checked_health" == 0 ]]; then health_rc=0
+        else installation_health || health_rc=$?; fi
         if (( health_rc == 5 )); then echo "Some components need manual review. Repair will not overwrite unrecognized files."; fi
         case "$requested" in
             --repair) (( health_rc != 5 )) || return 1; SELECTED_MODE="$requested"; return 0;;
@@ -282,12 +283,44 @@ select_firewall() {
     esac
 }
 
+# Interactive management stays open until Exit, uninstall, or a failed operation.
+# Explicit command-line modes and first-time installation remain one-shot.
+manage_session() {
+    local requested="$1" rc=0 checked_health=
+    shift
+    while true; do
+        rc=0
+        SELECTED_MODE=
+        select_mode "$requested" "$checked_health" || rc=$?
+        (( rc != 3 )) || return 0
+        (( rc == 0 )) || return "$rc"
+        # Do not put the installer in an if/|| condition: its transaction shell
+        # relies on errexit to stop when a command fails.
+        download_and_run "$SELECTED_MODE" "$@"
+        rc=$?
+        (( rc == 0 )) || return "$rc"
+        if [[ "$requested" != auto ]] || ! online_interactive; then return 0; fi
+        case "$SELECTED_MODE" in
+            --upgrade|--repair)
+                # download_and_run already printed a successful health recheck.
+                checked_health=0;;
+            --reconfigure) checked_health=;;
+            *) return 0;;
+        esac
+        # Never silently fall into a fresh install if managed settings disappear.
+        if ! managed_installation; then
+            echo "Managed installation is no longer detected; ending management." >&2
+            return 1
+        fi
+    done
+}
+
 main() {
     if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
         echo "Usage: sudo bash install-online.sh [--install | --upgrade | --reconfigure | --uninstall | --repair] [--no-configure] [--with-firewall | --no-firewall]"
         return 0
     fi
-    local arg modes=0 requested=auto rc=0
+    local arg modes=0 requested=auto
     local -a install_args=()
     for arg in "$@"; do
         case "$arg" in
@@ -306,10 +339,7 @@ main() {
     [[ $EUID == 0 ]] || { echo "Run using sudo." >&2; return 1; }
     grep -qx 'ID=debian' /etc/os-release || { echo "Debian is required." >&2; return 1; }
     download_dependencies
-    select_mode "$requested" || rc=$?
-    (( rc != 3 )) || return 0
-    (( rc == 0 )) || return "$rc"
-    download_and_run "$SELECTED_MODE" "${install_args[@]}"
+    manage_session "$requested" "${install_args[@]}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
