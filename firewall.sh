@@ -15,7 +15,8 @@ usage() {
     cat <<'HELP'
 Plex firewall manager
   sudo bash firewall.sh setup            Install manager and open configuration in an interactive terminal
-  sudo plex-firewall configure           Edit allowlist and apply with rollback
+  sudo plex-firewall configure           Guided IP setup, review and apply with rollback
+  sudo plex-firewall edit                Open advanced configuration editor
   sudo plex-firewall preview             Validate and display the rules
   sudo plex-firewall apply               Apply with timed rollback and confirmation
   sudo plex-firewall status              Display active managed rules
@@ -156,8 +157,8 @@ try:
                 raise ValueError("Invalid SSH_PORT")
             port, port_index = int(value), index
 except ValueError:
-    print("Existing configuration needs manual correction; opening editor.")
-    sys.exit(0)
+    print("Existing configuration needs manual correction. Run: sudo plex-firewall edit")
+    sys.exit(1)
 
 def ask(question, default=False):
     print(question + (" [Y/n] " if default else " [y/N] "), end="", flush=True)
@@ -209,7 +210,7 @@ try:
             interfaces = json.loads(raw)
         except (OSError, ValueError, subprocess.SubprocessError):
             interfaces = []
-            print("Could not detect interface networks; enter them manually.")
+            print("Could not detect IPv4 interface networks; enter them manually.")
         seen = set()
         for interface in interfaces:
             name = interface.get("ifname", "")
@@ -223,7 +224,7 @@ try:
                 except (KeyError, ValueError):
                     continue
                 net = local.network
-                if net.prefixlen == 0 or local.ip.is_loopback or local.ip.is_link_local or local.ip.is_multicast or local.ip.is_unspecified or net in seen:
+                if local.version != 4 or net.prefixlen == 0 or local.ip.is_loopback or local.ip.is_link_local or local.ip.is_multicast or local.ip.is_unspecified or net in seen:
                     continue
                 seen.add(net)
                 print(f"Interface {name}: {local} (network {net})")
@@ -245,6 +246,13 @@ try:
             offer("PLEX_ALLOW", net, "Plex TCP 32400")
             if port:
                 offer("SSH_ALLOW", net, f"SSH TCP {port}")
+        if not ssh and port and not allowed["SSH_ALLOW"]:
+            if ask("No SSH addresses selected. Disable SSH access (console-only)?"):
+                port = 0
+                if port_index is None:
+                    lines.append("SSH_PORT=0")
+                else:
+                    lines[port_index] = "SSH_PORT=0"
         if ssh and len(ssh) == 4:
             try:
                 peer_net = ipaddress.ip_network(ssh[0], strict=False)
@@ -277,9 +285,19 @@ configure_rules() {
     safe_config
     interactive_session || { die "Configure requires an interactive terminal."; return 1; }
     suggest_allowlist
+    safe_config
+    if ! render_rules "$CONF" >/dev/null; then
+        echo "No firewall rules changed. Run configure again or use sudo plex-firewall edit." >&2
+        return 1
+    fi
+    apply_rules
+}
+edit_config() {
+    require_host
+    safe_config
+    interactive_session || { die "Editing requires an interactive terminal."; return 1; }
     nano "$CONF"
     safe_config
-    apply_rules
 }
 configure_after_setup() {
     if interactive_session; then
@@ -309,12 +327,10 @@ setup() {
 # One IP address or CIDR per line. Remove # and replace the examples.
 # Plex clients (repeat as needed):
 # PLEX_ALLOW=192.0.2.0/24
-# PLEX_ALLOW=2001:db8:1::/64
 
 # SSH management (repeat as needed; use your actual admin IP/subnet):
 SSH_PORT=22
 # SSH_ALLOW=198.51.100.25/32
-# SSH_ALLOW=2001:db8:2::25/128
 # SSH_PORT=0 is console-only; remove SSH_ALLOW entries if used.
 
 # Optional additional ports (one IP/CIDR and one port per line):
@@ -453,6 +469,7 @@ main() {
     case "${1:-help}" in
         setup) setup;;
         configure) configure_rules;;
+        edit) edit_config;;
         preview) require_host; safe_config; render_rules "$CONF";;
         apply) apply_rules;;
         status) require_host; nft list table inet "$TABLE";;
