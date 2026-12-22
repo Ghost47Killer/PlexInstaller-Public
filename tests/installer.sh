@@ -9,7 +9,7 @@ if [[ "${1:-}" != worker ]]; then
     trap 'rm -rf "$root"' EXIT
     bash "$script" --help | grep -q -- --upgrade
     bash -n "$script"
-    for scenario in fresh upgrade rollback fresh-rollback; do
+    for scenario in fresh upgrade rollback fresh-rollback package-failure; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
@@ -21,6 +21,10 @@ if [[ "${1:-}" != worker ]]; then
                 grep -qx 'ENABLED=no' "$fixture/etc/plex-nas.conf"
                 test -f "$fixture/apt-called"
                 test -f "$fixture/etc/systemd/system/plex-nas.timer"
+                test -f "$fixture/package-guard-checked"
+                test ! -e "$fixture/run/systemd/system/plexmediaserver.service.d/00-plexinstaller-install-guard.conf"
+                test ! -e "$fixture/etc/systemd/system/plexmediaserver.service"
+                grep -qx 'active=0' "$fixture/state/plexmediaserver.service"
                 ;;
             upgrade)
                 test "$rc" = 0
@@ -40,12 +44,16 @@ if [[ "${1:-}" != worker ]]; then
                 grep -qx 'enabled=enabled' "$fixture/state/plex-nas.timer"
                 test ! -e "$fixture/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf"
                 ;;
-            fresh-rollback)
+            fresh-rollback|package-failure)
                 test "$rc" != 0
                 test ! -e "$fixture/usr/local/sbin/plex-nas"
                 test ! -e "$fixture/etc/plex-nas.conf"
                 test ! -e "$fixture/etc/systemd/system/plex-nas.timer"
                 test ! -e "$fixture/mnt/Plex"
+                test -f "$fixture/package-guard-checked"
+                test ! -e "$fixture/run/systemd/system/plexmediaserver.service.d/00-plexinstaller-install-guard.conf"
+                test ! -e "$fixture/etc/systemd/system/plexmediaserver.service"
+                test ! -e "$fixture/etc/apt/sources.list.d/plex.list"
                 ;;
         esac
         echo "PASS: $scenario"
@@ -92,7 +100,33 @@ systemctl() {
         *) echo "Unexpected mock systemctl command: $op" >&2; return 1;;
     esac
 }
-install_dependencies() { touch "$BASE/apt-called"; }
+package_installed() { [[ -f "$BASE/package-installed" ]]; }
+apt-get() {
+    touch "$BASE/apt-called"
+    if [[ "$*" == 'install -y plexmediaserver' ]]; then
+        # Reproduce the real vendor pre-install validation: a complete override
+        # or mask at /etc/systemd/system/plexmediaserver.service is rejected.
+        [[ ! -e "$BASE/etc/systemd/system/plexmediaserver.service" && ! -L "$BASE/etc/systemd/system/plexmediaserver.service" ]] || return 100
+        [[ -f "$BASE$INSTALL_GUARD" ]] || return 101
+        condition=$(sed -n 's/^ConditionPathExists=//p' "$BASE$INSTALL_GUARD")
+        [[ "$condition" == "$STAGE/allow-plex-start" && ! -e "$condition" ]] || return 102
+        touch "$BASE/package-guard-checked"
+        [[ "$scenario" != package-failure ]] || return 100
+        touch "$BASE/package-installed"
+        # Mimic the vendor asking systemd to enable/start the service, with the
+        # unsatisfied condition preventing launch while the install is incomplete.
+        write_state plexmediaserver.service 0 enabled
+    fi
+}
+curl() { printf 'synthetic key fixture\n' > "${@: -1}"; }
+gpg() {
+    case "$*" in
+        *--show-keys*) printf 'pub:::::::::\nfpr:::::::::6EFFEB478A6559D75C7C4FE706C521790B9CFFDE:\n';;
+        *--dearmor*) printf 'synthetic key fixture\n' > "${@: -2:1}";;
+        *) return 1;;
+    esac
+}
+id() { [[ "$1" == plex ]]; }
 chown() { [[ "${*: -1}" == "$BASE"/* ]]; }
 findmnt() { return 1; }
 systemd-analyze() { case "$scenario" in *rollback) return 23;; *) return 0;; esac; }
