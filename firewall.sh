@@ -261,7 +261,7 @@ try:
                 if local.version != 4 or net.prefixlen == 0 or local.ip.is_loopback or local.ip.is_link_local or local.ip.is_multicast or local.ip.is_unspecified or net in seen:
                     continue
                 seen.add(net)
-                candidates.append((f"{name} ({local})", net, False))
+                candidates.append((f"{name} ({local})", net, True))
         print("\nDETECTED IP ADDRESSES & NETWORKS")
         print("--------------------------------------------------")
         pending = []
