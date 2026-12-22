@@ -15,7 +15,7 @@ The suite parses the Bash scripts and embedded NAS manager. It uses isolated fix
 Coverage includes:
 
 - Verified downloads and consistent installer pin; official repository candidate origin and unique SHA-256; actual APT protocol guards reject unauthorized Plex archives or removal of Plex/SSH while allowing ordinary dependency removals.
-- Fresh installation upgrades Debian first. Managed Update / Repair preserves NAS configuration and reports package, manager, and service changes. Repair refuses unsafe/unrecognized files.
+- Fresh installation upgrades Debian first. Managed Update / Repair preserves NAS configuration and reports package, manager, and service changes. Repair restores recognized firewall drift from the confirmed rules, not pending allowlist edits, and refuses unsafe/unrecognized files.
 - Mount identity, read-only and security flags, ownership and permissions, symlink and nonempty-directory rejection, and safe restart. Runtime configuration must be root-owned mode 600.
 - NAS reconfiguration keeps the previous configuration until the candidate mount verifies; cancellation, handled signals and simulated abrupt process death restore prior configuration and service state using a durable journal.
 - Reset and Uninstall preserve remote media, refuse unsafe or custom data paths, and require explicit confirmation before deleting local Plex metadata.
