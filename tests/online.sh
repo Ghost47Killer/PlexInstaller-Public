@@ -2,6 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source ./install-online.sh
+ip() { return 1; }
+systemctl() { return 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$RESULT_FILE"' > "$work/fixture"
@@ -210,3 +212,28 @@ test "$session_rc" = 42
 test "$(cat "$work/session-operations")" = --upgrade
 test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 1
 echo "PASS: Update / Repair returns to menu, reconfigure returns, explicit modes and uninstall are one-shot, EOF exits, failures stop"
+
+# Completion uses current IPv4 addresses, ranks the SSH-server address first,
+# avoids duplicates, and does not claim readiness when Plex is stopped.
+(
+    ip() {
+        test "$*" = '-o -4 addr show up scope global'
+        printf '%s\n' '2: ens18    inet 192.0.2.15/27 brd 192.0.2.31 scope global ens18' \
+            '3: ens19    inet 198.51.100.12/28 scope global ens19' \
+            '4: ens20    inet 192.0.2.15/27 scope global ens20'
+    }
+    systemctl() { test "$*" = 'is-active --quiet plexmediaserver.service'; }
+    SSH_CONNECTION='198.51.100.25 50000 198.51.100.12 2222'
+    show_install_complete > "$work/web-links"
+    grep -Fq 'INSTALLATION COMPLETE' "$work/web-links"
+    test "$(grep 'http://' "$work/web-links" | head -n 1)" = '  http://198.51.100.12:32400/web/'
+    test "$(grep -c 'http://' "$work/web-links")" = 2
+    systemctl() { return 1; }
+    show_install_complete > "$work/web-links"
+    grep -Fq 'When Plex is running, open:' "$work/web-links"
+    ip() { return 1; }
+    show_install_complete > "$work/web-links"
+    grep -Fq 'No active IPv4 address detected.' "$work/web-links"
+    ! grep -q 'http://' "$work/web-links"
+)
+echo "PASS: final Plex web URLs use detected addresses, prefer SSH server IP and respect service status"
