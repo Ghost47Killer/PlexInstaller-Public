@@ -23,7 +23,7 @@ MANAGED=(
 )
 UNITS=(plex-nas.timer plex-nas.service plexmediaserver.service)
 declare -A WAS_ACTIVE WAS_ENABLED
-BACKUP= STAGE= TRANSACTION=0 COMMITTED=0
+BACKUP= STAGE= TRANSACTION=0 COMMITTED=0 REPAIR_MOUNT_CREATED=0
 MODE=auto CONFIGURE=1
 MOUNT_EXISTED=no MOUNT_MODE= MOUNT_OWNER=
 
@@ -31,9 +31,11 @@ fail() { echo "ERROR: $*" >&2; return 1; }
 usage() {
     cat <<'USAGE'
 PlexInstaller v1.5
-  bash install.sh [--install | --upgrade | --reconfigure | --uninstall] [--no-configure]
+  bash install.sh [--install | --upgrade | --repair | --health | --reconfigure | --uninstall] [--no-configure]
   --install       Initial installation (no older version required).
   --upgrade       Upgrade existing managed setup; no APT or NAS wizard.
+  --health        Read-only installation component check.
+  --repair        Restore missing dependencies and managed files; keep settings.
   --reconfigure   Reconfigure existing NAS settings without reinstalling.
   --uninstall     Remove Plex and managed NAS services after confirmation; retain library.
   --no-configure  Install with storage disabled or skip NAS reconfiguration.
@@ -119,6 +121,10 @@ rollback() {
             rmdir "$BASE/mnt/Plex" || failed=1
         fi
     fi
+    if (( REPAIR_MOUNT_CREATED )) && [[ -d "$BASE/mnt/Plex" ]]; then
+        if findmnt -n -M /mnt/Plex >/dev/null 2>&1; then failed=1
+        else rmdir "$BASE/mnt/Plex" || failed=1; fi
+    fi
     systemctl daemon-reload || failed=1
     for unit in "${UNITS[@]}"; do
         case "${WAS_ENABLED[$unit]}" in
@@ -181,6 +187,110 @@ verify_plex_key() {
     fingerprints=$(gpg --batch --show-keys --with-colons "$1" | awk -F: '$1=="pub"{primary=1;next} $1=="fpr"&&primary{print $10;primary=0}') || return 1
     [[ "$fingerprints" == 6EFFEB478A6559D75C7C4FE706C521790B9CFFDE ]]
 }
+REQUIRED_PACKAGES=(ca-certificates curl gnupg cifs-utils smbclient netcat-openbsd nano util-linux iproute2)
+declare -A PACKAGE_COMMANDS=([curl]=curl [gnupg]=gpg [cifs-utils]=mount.cifs [smbclient]=smbclient [netcat-openbsd]=nc [nano]=nano [util-linux]=setpriv [iproute2]=ip)
+dependency_present() { [[ "$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true)" == installed ]]; }
+dependency_healthy() {
+    dependency_present "$1" && { [[ -z "${PACKAGE_COMMANDS[$1]:-}" ]] || command -v "${PACKAGE_COMMANDS[$1]}" >/dev/null; }
+}
+plex_payload_present() {
+    id plex >/dev/null 2>&1 && [[ -x "$BASE/usr/lib/plexmediaserver/Plex Media Server" ]] &&
+        [[ -f "$BASE/lib/systemd/system/plexmediaserver.service" || -f "$BASE/usr/lib/systemd/system/plexmediaserver.service" ]]
+}
+HEALTH_MISSING=0 HEALTH_BLOCKED=0
+health_missing() { printf '  [REPAIR] %s\n' "$1"; HEALTH_MISSING=1; }
+health_blocked() { printf '  [REVIEW] %s\n' "$1"; HEALTH_BLOCKED=1; }
+health_ok() { printf '  [OK] %s\n' "$1"; }
+safe_owned_file() {
+    local mode owner
+    [[ -f "$BASE$1" && ! -L "$BASE$1" ]] || return 1
+    owner=$(stat -c %u "$BASE$1") || return 1
+    mode=$(stat -c %a "$BASE$1") || return 1
+    [[ "$owner" == 0 && "$mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$mode & 022) == 0 ))
+}
+health_managed_file() {
+    local path="$1" marker="$2" label="$3"
+    if [[ ! -e "$BASE$path" && ! -L "$BASE$path" ]]; then
+        health_missing "$label missing"
+    elif ! safe_owned_file "$path" || ! grep -Fq -- "$marker" "$BASE$path"; then
+        health_blocked "$label is not a recognized managed file"
+    else
+        health_ok "$label"
+    fi
+}
+health_check() {
+    HEALTH_MISSING=0 HEALTH_BLOCKED=0
+    local pkg path repo expected actual enabled key_dir mount_contents
+    echo "Installation health:"
+    if safe_owned_file "$CONF" && [[ "$(stat -c '%u:%a' "$BASE$CONF")" == '0:600' ]] && grep -Eq '^ENABLED=(yes|no)$' "$BASE$CONF" && grep -q '^NAS_IP=' "$BASE$CONF" && grep -q '^NAS_SHARE=' "$BASE$CONF"; then
+        if bash "$STAGE/manager" validate-config >/dev/null 2>&1; then
+            health_ok "Saved NAS configuration"
+        else
+            health_blocked "Saved NAS configuration is invalid; use Reconfigure or restore a backup"
+        fi
+    else
+        health_blocked "NAS configuration is missing or unsafe; restore it from backup before Repair"
+    fi
+    health_managed_file "$MANAGER" 'PLEX STORAGE MANAGEMENT' "NAS management command"
+    if [[ -f "$BASE$MANAGER" && ! -L "$BASE$MANAGER" && ! -x "$BASE$MANAGER" ]]; then health_missing "NAS command is not executable"; fi
+    health_managed_file /etc/systemd/system/plex-nas.service 'ExecStart=/usr/local/sbin/plex-nas recover' "NAS recovery service"
+    health_managed_file /etc/systemd/system/plex-nas.timer 'Unit=plex-nas.service' "NAS recovery timer"
+    health_managed_file /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf 'ExecStartPre=+/usr/local/sbin/plex-nas check' "Plex NAS startup gate"
+    if package_installed && plex_payload_present; then health_ok "Plex Media Server package and executable"
+    else health_missing "Plex Media Server package, executable or vendor service"; fi
+    local -a missing=()
+    for pkg in "${REQUIRED_PACKAGES[@]}"; do dependency_healthy "$pkg" || missing+=("$pkg"); done
+    if (( ${#missing[@]} )); then health_missing "Dependencies: ${missing[*]}"; else health_ok "Required Debian dependencies"; fi
+    repo="$BASE/etc/apt/sources.list.d/plex.list"
+    if [[ ! -e "$repo" && ! -L "$repo" ]]; then
+        health_missing "Official Plex APT source"
+    elif ! safe_owned_file /etc/apt/sources.list.d/plex.list || [[ "$(cat "$repo")" != 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' ]]; then
+        health_blocked "Plex APT source differs from the managed source"
+    else
+        health_ok "Official Plex APT source"
+    fi
+    for path in "$BASE"/etc/apt/sources.list.d/plex*; do
+        if [[ ( -e "$path" || -L "$path" ) && "$path" != "$repo" ]]; then health_blocked "Additional Plex APT source; review manually"; fi
+    done
+    path=/etc/apt/keyrings/plexmediaserver.v2.gpg
+    if [[ -e "$BASE$path" || -L "$BASE$path" ]] && ! safe_owned_file "$path"; then
+        health_blocked "Unexpected Plex signing key path"
+    elif [[ -f "$BASE$path" ]] && command -v gpg >/dev/null; then
+        key_dir=$(mktemp -d "$STAGE/key-health.XXXXXXXX")
+        if GNUPGHOME="$key_dir" verify_plex_key "$BASE$path" 2>/dev/null; then health_ok "Plex APT signing key"
+        else health_missing "Plex APT signing key verification failed"; fi
+        rm -rf -- "$key_dir"
+    else health_missing "Plex signing key or verification tool"; fi
+    if [[ -e "$BASE$INSTALL_GUARD" || -L "$BASE$INSTALL_GUARD" || -L "$BASE/etc/systemd/system/plexmediaserver.service" || -e "$BASE/etc/systemd/system/plexmediaserver.service" ]]; then
+        health_blocked "Unexpected Plex startup override or interrupted startup guard"
+    fi
+    if [[ -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ]]; then
+        health_blocked "Unexpected mount directory"
+    elif awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; then
+        health_blocked "Manual /mnt/Plex fstab entry"
+    elif findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
+        expected=$(awk -F= '$1=="NAS_IP"{ip=substr($0,index($0,"=")+1)} $1=="NAS_SHARE"{share=substr($0,index($0,"=")+1)} END{if(ip!=""&&share!="")print "//"ip"/"share}' "$BASE$CONF" 2>/dev/null || true)
+        actual=$(findmnt -n -M /mnt/Plex -t cifs -o SOURCE 2>/dev/null || true)
+        if [[ -n "$expected" && "$actual" == "$expected" ]]; then health_ok "Expected NAS mount is present"
+        else health_blocked "Unexpected mount at /mnt/Plex"; fi
+    elif [[ ! -d "$BASE/mnt/Plex" ]]; then health_missing "NAS mount directory"
+    elif ! mount_contents=$(find "$BASE/mnt/Plex" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null); then health_blocked "Cannot inspect the unmounted NAS directory"
+    elif [[ -n "$mount_contents" ]]; then health_blocked "Unmounted NAS directory contains local files"
+    else health_ok "NAS mount directory (not mounted)"; fi
+    if [[ -f "$BASE$CONF" && ! -L "$BASE$CONF" ]]; then
+        enabled=$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")
+        if [[ "$enabled" == yes ]]; then
+            if systemctl is-active --quiet plex-nas.timer && systemctl is-enabled --quiet plex-nas.timer; then health_ok "NAS recovery enabled and scheduled"
+            else health_missing "NAS recovery is enabled in settings but timer is unavailable or inactive"; fi
+        elif [[ "$enabled" == no ]]; then
+            echo "  [INFO] NAS setup intentionally disabled; Plex can remain stopped"
+        fi
+    fi
+    if (( HEALTH_BLOCKED )); then echo "Health: manual review required; Repair will not overwrite unknown files or lost settings."; return 5; fi
+    if (( HEALTH_MISSING )); then echo "Health: missing or damaged components can be repaired."; return 4; fi
+    echo "Health: installed components present."
+}
+
 install_dependencies() {
     export DEBIAN_FRONTEND=noninteractive
     # Never remove unrelated sources and never implicitly upgrade existing Plex.
@@ -188,8 +298,27 @@ install_dependencies() {
     for file in "$BASE"/etc/apt/sources.list.d/plex*; do
         [[ ! -e "$file" || "$file" == "$BASE/etc/apt/sources.list.d/plex.list" ]] || { fail "Another Plex APT source exists: $file"; return 1; }
     done
-    apt-get update
-    apt-get install -y ca-certificates curl gnupg cifs-utils smbclient netcat-openbsd nano util-linux iproute2
+    if [[ "$MODE" == repair ]]; then
+        # Temporarily remove only the recognized source so missing/broken signing
+        # keys cannot prevent Debian dependency repair. It is in the backup.
+        if [[ -f "$BASE/etc/apt/sources.list.d/plex.list" ]]; then
+            rm -f -- "$BASE/etc/apt/sources.list.d/plex.list"
+        fi
+        local pkg
+        local -a missing=() damaged=()
+        for pkg in "${REQUIRED_PACKAGES[@]}"; do
+            if ! dependency_present "$pkg"; then missing+=("$pkg")
+            elif ! dependency_healthy "$pkg"; then damaged+=("$pkg"); fi
+        done
+        if (( ${#missing[@]} || ${#damaged[@]} )); then
+            apt-get update
+            if (( ${#missing[@]} )); then apt-get install -y "${missing[@]}"; fi
+            if (( ${#damaged[@]} )); then apt-get install -y --reinstall "${damaged[@]}"; fi
+        fi
+    else
+        apt-get update
+        apt-get install -y ca-certificates curl gnupg cifs-utils smbclient netcat-openbsd nano util-linux iproute2
+    fi
     # Verify exactly one primary key, not merely the first key in a bundle.
     curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://downloads.plex.tv/plex-keys/PlexSign.v2.key -o "$STAGE/plex.key"
     verify_plex_key "$STAGE/plex.key" || { fail "Plex signing key verification failed."; return 1; }
@@ -198,7 +327,7 @@ install_dependencies() {
     printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' > "$STAGE/plex.list"
     publish_file "$STAGE/plex.list" /etc/apt/sources.list.d/plex.list 644
     apt-get update
-    if ! package_installed; then
+    if ! package_installed || { [[ "$MODE" == repair ]] && ! plex_payload_present; }; then
         # Plex's pre-install script rejects /etc/systemd/system/plexmediaserver.service,
         # including the symlink created by a mask. Use a transient *condition* drop-in
         # instead: systemd skips activation without reporting a failed start job.
@@ -213,7 +342,8 @@ install_dependencies() {
         publish_file "$STAGE/install-guard" "$INSTALL_GUARD" 644
         GUARD_CREATED=1
         systemctl daemon-reload
-        apt-get install -y plexmediaserver
+        if package_installed; then apt-get install -y --reinstall plexmediaserver
+        else apt-get install -y plexmediaserver; fi
         if systemctl is-active --quiet plexmediaserver.service; then
             systemctl stop plexmediaserver.service
             fail "Plex started despite its installation guard; installation stopped."; return 1
@@ -221,6 +351,13 @@ install_dependencies() {
     fi
     package_installed || { fail "Plex package installation did not complete."; return 1; }
     id plex >/dev/null
+    if [[ "$MODE" == repair ]]; then
+        plex_payload_present || { fail "Plex package payload is still missing."; return 1; }
+        local pkg
+        for pkg in "${REQUIRED_PACKAGES[@]}"; do
+            dependency_healthy "$pkg" || { fail "Dependency $pkg is still missing."; return 1; }
+        done
+    fi
 }
 
 validate_existing() {
@@ -1354,7 +1491,7 @@ PLEX
 
 apply_managed() {
     # Stop timer before recovery job to prevent a new invocation.
-    local unit
+    local unit mount_contents
     for unit in "${UNITS[@]}"; do
         if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
     done
@@ -1366,6 +1503,18 @@ apply_managed() {
         chown root:root "$BASE/mnt/Plex"
         chmod 000 "$BASE/mnt/Plex"
         publish_file "$STAGE/config" "$CONF" 600
+    elif [[ "$MODE" == repair ]]; then
+        install_dependencies
+        if [[ ! -d "$BASE/mnt/Plex" ]]; then
+            mkdir -p "$BASE/mnt/Plex"
+            REPAIR_MOUNT_CREATED=1
+            chown root:root "$BASE/mnt/Plex"
+            chmod 000 "$BASE/mnt/Plex"
+        elif ! findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
+            # Do not overwrite an existing mount directory or its permissions.
+            mount_contents=$(find "$BASE/mnt/Plex" -mindepth 1 -maxdepth 1 -print -quit) || { fail "Cannot inspect mount directory."; return 1; }
+            [[ -z "$mount_contents" ]] || { fail "Local mount directory is not empty."; return 1; }
+        fi
     fi
     publish_file "$STAGE/manager" "$MANAGER" 755
     publish_file "$STAGE/service" /etc/systemd/system/plex-nas.service 644
@@ -1383,7 +1532,16 @@ apply_managed() {
         systemctl daemon-reload
         GUARD_CREATED=0
     fi
-    if [[ "$MODE" == upgrade ]]; then
+    if [[ "$MODE" == repair ]]; then
+        rm -f -- "$BASE/run/plex-nas/state"
+        if [[ "$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")" == yes ]]; then
+            systemctl enable plex-nas.timer
+            systemctl start plex-nas.timer
+            if [[ "${WAS_ACTIVE[plexmediaserver.service]}" == yes ]] && bash "$BASE$MANAGER" check; then systemctl start plexmediaserver.service; fi
+        else
+            systemctl disable plex-nas.timer
+        fi
+    elif [[ "$MODE" == upgrade ]]; then
         # Maintain existing enablement and running intent. Never alter config bytes.
         rm -f -- "$BASE/run/plex-nas/state"
         if [[ "${WAS_ACTIVE[plexmediaserver.service]}" == yes ]]; then
@@ -1472,7 +1630,7 @@ uninstall_managed() {
 main() {
     while (( $# )); do
         case "$1" in
-            --install|--upgrade|--reconfigure|--uninstall) [[ "$MODE" == auto ]] || { fail "Choose one installation mode."; return 1; }; MODE=${1#--};;
+            --install|--upgrade|--repair|--health|--reconfigure|--uninstall) [[ "$MODE" == auto ]] || { fail "Choose one installation mode."; return 1; }; MODE=${1#--};;
             --no-configure) CONFIGURE=0;;
             -h|--help) usage; return 0;;
             *) usage; return 2;;
@@ -1493,10 +1651,18 @@ main() {
         else fail "Incomplete existing managed installation. Review before proceeding."; return 1
         fi
     fi
-    if [[ "$MODE" == upgrade || "$MODE" == reconfigure || "$MODE" == uninstall ]]; then
+    if [[ "$MODE" == health || "$MODE" == repair ]]; then
+        : # health_check explains missing/unsafe config without overwriting it.
+    elif [[ "$MODE" == upgrade || "$MODE" == reconfigure || "$MODE" == uninstall ]]; then
         [[ -f "$CONF" && -f "$MANAGER" ]] || { fail "No existing managed installation; use --install."; return 1; }
     else
         [[ ! -e "$CONF" && ! -e "$MANAGER" ]] || { fail "Managed installation already exists; use --upgrade."; return 1; }
+    fi
+    if [[ "$MODE" == health ]]; then
+        trap finish EXIT
+        stage_payload
+        health_check
+        return $?
     fi
     check_prerequisites
     if [[ "$MODE" == reconfigure ]]; then
@@ -1524,6 +1690,11 @@ main() {
     fi
     stage_payload
     if [[ "$MODE" == upgrade ]]; then validate_existing; fi
+    if [[ "$MODE" == repair ]]; then
+        local health_rc=0
+        health_check || health_rc=$?
+        (( health_rc == 0 || health_rc == 4 )) || return "$health_rc"
+    fi
     backup_state
     TRANSACTION=1
     apply_managed
