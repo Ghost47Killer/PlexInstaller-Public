@@ -147,6 +147,42 @@ confirm_firewall_apply <<< y
 if confirm_firewall_apply <<< n; then exit 1; fi
 if confirm_firewall_apply </dev/null; then exit 1; fi
 echo "PASS: Apply defaults Yes only on explicit Enter, No or EOF does not apply"
+
+# Render the live/proposed summary from a real-format nftables rule fixture.
+cat > "$work/review-rules" <<'RULES'
+table inet plexinstaller {
+ chain input {
+  type filter hook input priority filter; policy drop;
+  ip saddr { 192.0.2.0/27, 198.51.100.25/32 } tcp dport 32400 accept
+  ip saddr { 192.0.2.0/27, 198.51.100.25/32 } tcp dport 2222 accept
+  ip saddr 203.0.113.42 tcp dport 443 accept
+  ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept
+ }
+}
+RULES
+summarize_firewall_access < "$work/review-rules" > "$work/rules-summary"
+grep -Eq '192\.0\.2\.0/27[[:space:]]+TCP 2222, TCP 32400' "$work/rules-summary"
+grep -Eq '203\.0\.113\.42[[:space:]]+TCP 443' "$work/rules-summary"
+! grep -q 'table inet' "$work/rules-summary"
+echo "PASS: friendly live rules summary with exact allowed ports"
+(
+    CONF="$work/modify.conf"
+    printf '%s\n' 'SSH_PORT=22' 'ALLOW=198.51.100.25/32' 'ALLOW=192.0.2.0/27' 'ALLOW=203.0.113.42' 'ALLOW_TCP=203.0.113.42 443' > "$CONF"
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist replace <<< $'n\ny\nn\ny\nn' > "$work/modify-log"
+    grep -Fxq 'SSH_PORT=2222' "$CONF"
+    grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
+    ! grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
+    grep -Fxq 'ALLOW=203.0.113.42/32' "$CONF"
+    grep -Fxq 'ALLOW_TCP=203.0.113.42 443' "$CONF"
+    grep -Fq 'Previously saved address' "$work/modify-log"
+    cp "$CONF" "$work/modify-before"
+    rc=0
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist replace <<< $'n\nn\nn\nn\nn' || rc=$?
+    test "$rc" = 3
+    cmp "$CONF" "$work/modify-before"
+)
+echo "PASS: rescan reoffers saved and detected addresses; removal retains custom ports; all declined leaves config unchanged"
+
 # No host changes: mock editor/apply and the installed command.
 interactive_session() { return 0; }
 CMD="$work/manager"
@@ -158,7 +194,7 @@ configure_after_setup </dev/null
 test "$(cat "$CONFIGURE_LOG")" = configure
 require_host() { :; }
 safe_config() { :; }
-suggest_allowlist() { echo wizard >> "$CONFIGURE_LOG"; }
+suggest_allowlist() { echo wizard >> "$CONFIGURE_LOG"; printf '%s\n' "$1" > "$work/wizard-mode"; }
 render_rules() { :; }
 nano() { echo editor >> "$CONFIGURE_LOG"; }
 apply_once() { echo apply >> "$CONFIGURE_LOG"; }
@@ -171,14 +207,29 @@ configure_after_setup
 test "$(wc -l < "$CONFIGURE_LOG")" = 4
 echo "PASS: automatic guided setup, advanced editor only on request, and noninteractive skip"
 (
+    interactive_session() { return 0; }
+    : > "$CONFIGURE_LOG"
+    show_active_access() { echo active >> "$CONFIGURE_LOG"; }
+    rc=0
+    configure_rules --review <<< n || rc=$?
+    test "$rc" = 3
+    test "$(cat "$CONFIGURE_LOG")" = active
+    : > "$CONFIGURE_LOG"
+    configure_rules --review <<< ""
+    test "$(cat "$CONFIGURE_LOG")" = $'active\nwizard\napply'
+    test "$(cat "$work/wizard-mode")" = replace
+)
+echo "PASS: current access shown before modify; No skips scan and Yes rescans"
+
+(
     attempts=0
     apply_once() { attempts=$((attempts+1)); if (( attempts == 1 )); then return 4; fi; }
     prepare_allowlist() { :; }
-    apply_with_retry configure <<< R
+    apply_with_retry configure <<< ""
     test "$attempts" = 2
     attempts=0
     rc=0
-    apply_with_retry configure <<< S || rc=$?
+    apply_with_retry configure <<< n || rc=$?
     test "$rc" = 3
     test "$attempts" = 1
     apply_once() { return 1; }
