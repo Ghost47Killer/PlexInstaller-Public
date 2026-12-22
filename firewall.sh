@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optional host-only nftables firewall. Setup does not activate rules.
+# Optional host-only nftables firewall. Setup activates rules only after interactive confirmation.
 set -Eeuo pipefail
 umask 077
 CONF=/etc/plex-firewall.conf
@@ -14,7 +14,7 @@ die() { echo "ERROR: $*" >&2; return 1; }
 usage() {
     cat <<'HELP'
 Plex firewall manager
-  sudo bash firewall.sh setup            Install manager and editable configuration
+  sudo bash firewall.sh setup            Install manager and open configuration in an interactive terminal
   sudo plex-firewall configure           Edit allowlist and apply with rollback
   sudo plex-firewall preview             Validate and display the rules
   sudo plex-firewall apply               Apply with timed rollback and confirmation
@@ -126,11 +126,9 @@ configure_rules() {
     safe_config
     apply_rules
 }
-offer_configuration() {
-    local answer
-    if interactive_session &&
-        read -r -p 'Configure the Plex firewall now? [y/N] ' answer &&
-        [[ "$answer" == y || "$answer" == Y ]]; then
+configure_after_setup() {
+    if interactive_session; then
+        echo "Opening firewall allowlist configuration."
         # A separate invocation retains fail-fast semantics inside the applying
         # command; an optional firewall failure must not undo Plex installation.
         if "$CMD" configure; then
@@ -193,7 +191,7 @@ UNIT
     echo "Edit: sudo nano $CONF"
     echo "Preview: sudo plex-firewall preview"
     echo "Apply: sudo plex-firewall apply"
-    offer_configuration
+    configure_after_setup
 }
 deactivate() {
     [[ -f "$RULES" && -f "$UNIT" ]] || { die "No managed firewall configuration."; return 1; }
