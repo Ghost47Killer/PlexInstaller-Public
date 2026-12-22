@@ -1617,9 +1617,8 @@ PLEX
 }
 
 # APT owns dependency resolution. The installer never forces held, unauthenticated,
-# essential-package or downgrade operations. On a terminal APT shows its own plan
-# and asks for approval; in unattended mode removals require an interactive rerun.
-guest_upgrade_interactive() { [[ -t 0 && -t 1 ]]; }
+# essential-package or downgrade operations. Selecting Update / Repair approves
+# the ordinary APT transaction, including dependency-related removals.
 snapshot_packages() {
     LC_ALL=C dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' |
         awk -F '\t' '$3=="installed" {print $1 "\t" $2}' | LC_ALL=C sort
@@ -1647,17 +1646,8 @@ upgrade_guest_packages() {
         printf '%s\n' "$plan"
         fail "APT would remove Plex or the active SSH server. Review package conflicts before updating."; return 1
     fi
-    if guest_upgrade_interactive; then
-        # APT's own prompt displays the final calculated transaction, including removals.
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get -o Dpkg::Options::=--force-confold dist-upgrade </dev/tty
-    else
-        if grep -Eq '^(Remv|Purg) ' <<< "$plan"; then
-            printf '%s\n' "$plan"
-            fail "Package removals require an interactive Update / Repair so you can review APT's plan."; return 1
-        fi
-        DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove -o Dpkg::Options::=--force-confold dist-upgrade
-    fi
+    echo "Applying the APT package upgrade automatically (Yes)."
+    DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade
     snapshot_packages > "$STAGE/packages-after"
     package_installed && plex_payload_present || { fail "Plex is missing after the package upgrade."; return 1; }
     local pkg
