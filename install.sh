@@ -1618,22 +1618,15 @@ PLEX
 
 # APT owns dependency resolution. The installer never forces held, unauthenticated,
 # essential-package or downgrade operations. Selecting Update / Repair approves
-# the ordinary APT transaction, including dependency-related removals.
+# the ordinary APT transaction, including dependency-related removals. Fresh
+# installations perform the same update before installing Plex.
 snapshot_packages() {
     LC_ALL=C dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' |
         awk -F '\t' '$3=="installed" {print $1 "\t" $2}' | LC_ALL=C sort
 }
-upgrade_guest_packages() {
+run_guest_package_upgrade() {
     local plan
-    # Use the exact signed public repository already validated/repaired by the
-    # installation health check, never a cached index after a refresh error.
-    if ! safe_owned_file /etc/apt/sources.list.d/plex.list ||
-       [[ "$(cat "$BASE/etc/apt/sources.list.d/plex.list")" != 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' ]] ||
-       ! safe_owned_file /etc/apt/keyrings/plexmediaserver.v2.gpg ||
-       ! verify_plex_key "$BASE/etc/apt/keyrings/plexmediaserver.v2.gpg"; then
-        fail "Official Plex repository or signing key is not valid; repair before package updates."; return 1
-    fi
-    printf '\n%s\n%s\n' 'DEBIAN AND PLEX PACKAGE UPDATES' '=================================================='
+    printf '\n%s\n%s\n' "$1" '=================================================='
     echo "Updating packages inside this Debian guest. APT may install or remove dependencies."
     echo "Package upgrades cannot be automatically rolled back. No automatic reboot."
     apt-get update --error-on=any
@@ -1649,6 +1642,17 @@ upgrade_guest_packages() {
     echo "Applying the APT package upgrade automatically (Yes)."
     DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade
     snapshot_packages > "$STAGE/packages-after"
+}
+upgrade_guest_packages() {
+    # Use the exact signed public repository already validated/repaired by the
+    # installation health check, never a cached index after a refresh error.
+    if ! safe_owned_file /etc/apt/sources.list.d/plex.list ||
+       [[ "$(cat "$BASE/etc/apt/sources.list.d/plex.list")" != 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' ]] ||
+       ! safe_owned_file /etc/apt/keyrings/plexmediaserver.v2.gpg ||
+       ! verify_plex_key "$BASE/etc/apt/keyrings/plexmediaserver.v2.gpg"; then
+        fail "Official Plex repository or signing key is not valid; repair before package updates."; return 1
+    fi
+    run_guest_package_upgrade 'DEBIAN AND PLEX PACKAGE UPDATES'
     package_installed && plex_payload_present || { fail "Plex is missing after the package upgrade."; return 1; }
     local pkg
     for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -1706,7 +1710,10 @@ apply_managed() {
         if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
     done
     if [[ "$MODE" == install ]]; then
+        # Bring the dedicated guest up to date before resolving Plex dependencies.
+        run_guest_package_upgrade 'DEBIAN PACKAGE UPDATES'
         install_dependencies
+        snapshot_packages > "$STAGE/packages-after"
         mkdir -p "$BASE/mnt/Plex"
         # Only an unmounted local directory may be secured.
         findmnt -n -M /mnt/Plex >/dev/null 2>&1 && { fail "Mount appeared during install."; return 1; }
@@ -2067,7 +2074,8 @@ main() {
     backup_state
     TRANSACTION=1
     apply_managed
-    if [[ "$MODE" == upgrade || "$MODE" == repair ]]; then report_managed_changes; fi
+    if [[ "$MODE" == upgrade || "$MODE" == repair ]]; then report_managed_changes
+    elif [[ "$MODE" == install ]]; then report_package_changes; fi
     COMMITTED=1
     flock -u 9
     exec 9>&-
