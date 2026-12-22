@@ -25,7 +25,7 @@ At the NAS wizard, supply the storage address and credentials or enter **S** to 
 
 ## Existing installation
 
-Run the same command from the main page again. The installer detects its managed configuration, performs a read-only installation health check, and offers:
+Run the same command from the main page again. The installer detects its managed configuration, performs a read-only health check grouped into Plex/system, NAS/recovery, firewall, and overall status, then offers:
 
 1. **Update:** refresh the installer-managed NAS services and existing firewall manager without changing saved configuration or active firewall rules. The Plex package itself uses [APT updates](MAINTENANCE.md).
 2. **Reconfigure:** choose NAS storage and/or firewall configuration separately, without reinstalling Plex.
