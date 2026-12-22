@@ -427,6 +427,7 @@ case "$1" in
         touch "$MOCK_HOST/enabled" "$MOCK_HOST/active"
         if [[ -f "$MOCK_HOST/crash-commit" ]]; then kill -9 "$PPID"; exit 77; fi
         test ! -f "$MOCK_HOST/fail-enable";;
+    start) touch "$MOCK_HOST/active";;
     disable) rm -f "$MOCK_HOST/enabled";;
     stop) if [[ "$2" == plexinstaller-firewall.service ]]; then rm -f "$MOCK_HOST/active" "$MOCK_HOST/live"; fi;;
     *) exit 1;;
@@ -549,6 +550,37 @@ MOCK
     )
     unchanged
     echo "PASS: abrupt commit death recovers by timed helper and on reboot; advanced edits retained and simultaneous changes refused"
+    # Repair uses last confirmed rules, not manually edited/unapplied allowlist.
+    reset_fixture
+    printf 'ALLOW=203.0.113.0/24\nSSH_PORT=22\n' > "$root/config"
+    cp "$root/config" "$root/advanced-pending"
+    sed -i 's/192.0.2.0\/24/192.0.2.0\/25/g' "$root/live"
+    cp "$root/live" "$root/drifted"
+    SSH_CONNECTION='198.51.100.50 50000 192.0.2.5 22' expect_rc 1 "$root/manager" repair <<< $'y\nKEEP'
+    cmp "$root/live" "$root/drifted"
+    SSH_CONNECTION='192.0.2.50 50000 192.0.2.5 22' expect_rc 3 "$root/manager" repair <<< n
+    cmp "$root/live" "$root/drifted"
+    SSH_CONNECTION='192.0.2.50 50000 192.0.2.5 22' expect_rc 4 "$root/manager" repair <<< $'y\nWRONG'
+    cmp "$root/live" "$root/drifted"
+    SSH_CONNECTION='192.0.2.50 50000 192.0.2.5 22' expect_rc 0 "$root/manager" repair <<< $'y\nKEEP'
+    cmp "$root/live" "$root/original-rules"
+    cmp "$root/etc/firewall.nft" "$root/original-rules"
+    cmp "$root/config" "$root/advanced-pending"
+    rm "$root/active"
+    expect_rc 0 "$root/manager" repair </dev/null
+    test -f "$root/active"
+    rm "$root/live"
+    expect_rc 0 "$root/manager" repair <<< $'y\nKEEP'
+    cmp "$root/live" "$root/original-rules"
+    sed -i '/ct state invalid drop/a\        tcp dport 9999 accept' "$root/live"
+    cp "$root/live" "$root/unknown-live"
+    expect_rc 1 "$root/manager" repair <<< $'y\nKEEP'
+    cmp "$root/live" "$root/unknown-live"
+    rm "$root/enabled" "$root/live" "$root/active"
+    expect_rc 3 "$root/manager" repair <<< $'y\nKEEP'
+    test ! -e "$root/enabled" && test ! -e "$root/live"
+    echo "PASS: confirmed-only repair restores known drift and active service; SSH refusal, rollback, unknown rules and disabled firewall remain safe"
+
     printf 'SSH_PORT=22\n' > "$root/empty"
     bash -c 'source "$1"; render_rules "$2" validate' fixture "$PWD/firewall.sh" "$root/empty"
     printf 'SSH_PORT=32400\n' > "$root/empty"
