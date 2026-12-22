@@ -302,11 +302,19 @@ elif [[ "$scenario" == repair* || "$scenario" == health-good ]]; then
     backup_state
     TRANSACTION=1
     apply_managed
+    report_managed_changes > "$BASE/change-report"
+    grep -Fq "[PRESERVED] NAS settings (unchanged)" "$BASE/change-report"
+    grep -Fq "[RESTORED]" "$BASE/change-report"
     COMMITTED=1
     health_check
 else
     backup_state
     TRANSACTION=1
     apply_managed
+    if [[ "$MODE" == upgrade ]]; then
+        report_managed_changes > "$BASE/change-report"
+        grep -Fq "[PRESERVED] NAS settings (unchanged)" "$BASE/change-report"
+        grep -Fq "[UPDATED]  NAS management command" "$BASE/change-report"
+    fi
     COMMITTED=1
 fi
