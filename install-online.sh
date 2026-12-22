@@ -3,8 +3,8 @@
 set -euo pipefail
 umask 077
 INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/1e8b83b64ee5a3907f13c774db052030000fea6e/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/d492522adcb1ff8093139023deaac389d4ed33bc/firewall.sh'
-FIREWALL_SHA256='b1004aa0902d6ddeb1b32ecdc40f8f55bce4c0d5cc40032adc4bf95f0086feee'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/cde6a60851d116e97bb16a09c2ba0d868dd0b3ed/firewall.sh'
+FIREWALL_SHA256='c50603acbb5073299fbf0526bd0a26bf1139aba43c3ced55c07b211841cd02fc'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
 INSTALL_SHA256='023290ae82cb4c06da566384198debb6eef4d26ea4c43554a6e80e9937bca3ce'
@@ -152,6 +152,36 @@ select_mode() {
     SELECTED_MODE=--install
 }
 
+show_nas_summary() {
+    printf '\n%s\n%s\n' 'CURRENT NAS CONFIGURATION' '=================================================='
+    if [[ -f /etc/plex-nas.conf && ! -L /etc/plex-nas.conf ]]; then
+        awk -F= '
+$1=="NAS_IP" {ip=substr($0,index($0,"=")+1)}
+$1=="NAS_SHARE" {share=substr($0,index($0,"=")+1)}
+$1=="NAS_USER" {user=substr($0,index($0,"=")+1)}
+$1=="ACCESS_MODE" {access=$2}
+$1=="ENABLED" {enabled=$2}
+END {
+    printf "  %-18s %s\n","NAS address:", (ip==""?"Not configured":ip)
+    printf "  %-18s %s\n","Share:", (share==""?"Not configured":share)
+    printf "  %-18s %s\n","Username:", (user==""?"Not configured":user)
+    printf "  %-18s %s\n","Saved access:", (access=="rw"?"Read/write":(access=="ro"?"Read-only":"Unknown"))
+    printf "  %-18s %s\n","Recovery setting:", (enabled=="yes"?"Enabled":(enabled=="no"?"Disabled":"Unknown"))
+}' /etc/plex-nas.conf
+    else
+        echo "  No saved NAS configuration available."
+    fi
+    local source
+    if source=$(findmnt -n -M /mnt/Plex -o SOURCE 2>/dev/null); then
+        printf '  %-18s %s\n' 'Live mount:' "$source"
+    else printf '  %-18s %s\n' 'Live mount:' 'Not mounted'; fi
+    if systemctl is-active --quiet plex-nas.timer; then printf '  %-18s %s\n' 'Recovery timer:' 'Active'
+    else printf '  %-18s %s\n' 'Recovery timer:' 'Inactive'; fi
+    if systemctl is-active --quiet plexmediaserver.service; then printf '  %-18s %s\n' 'Plex service:' 'Running'
+    else printf '  %-18s %s\n' 'Plex service:' 'Stopped'; fi
+    echo
+}
+
 download_and_run() (
     set -euo pipefail
     local work mode="${1:---install}" rc
@@ -160,6 +190,7 @@ download_and_run() (
     trap 'rm -rf -- "$work"' EXIT
     if [[ "$mode" == --reconfigure && " $* " != *' --no-configure '* ]]; then
         local answer
+        if online_interactive; then show_nas_summary; fi
         if ! online_interactive || ! read -r -p 'Reconfigure NAS storage? [Y/n] ' answer || [[ -n "$answer" && "${answer,,}" != y && "${answer,,}" != yes ]]; then
             args+=(--no-configure)
         fi
@@ -188,11 +219,14 @@ download_and_run() (
         echo
         echo 'Plex setup complete. Optional firewall setup follows.'
         if [[ "$mode" == --reconfigure ]] && firewall_present; then
-            select_firewall 'Reconfigure the existing Plex firewall? [Y/n] '
+            # The firewall manager displays the live rules before requesting
+            # permission to modify them. Do not ask a duplicate prompt here.
+            if [[ "$FIREWALL_CHOICE" != no ]] && online_interactive; then WITH_FIREWALL=1; fi
+            firewall_action=(setup --reconfigure)
         else
             select_firewall 'Install and configure the optional Plex firewall? [Y/n] '
+            firewall_action=(setup)
         fi
-        firewall_action=(setup)
     fi
     if (( WITH_FIREWALL )); then
         if ! download_verified "$FIREWALL_URL" "$FIREWALL_SHA256" "$work/firewall.sh"; then
