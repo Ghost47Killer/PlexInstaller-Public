@@ -56,6 +56,45 @@ echo "PASS: previous rules restored by rollback, confirmed rules retained"
 awk "/^        cat > .*<<'CONFIG'/ {inside=1;next} /^CONFIG$/ {inside=0} inside" firewall.sh > "$work/example"
 cmp "$work/example" config/plex-firewall.conf.example
 echo "PASS: documented example matches installed configuration"
+# Only explicitly allowed destination ports may be opened.
+printf '%s\n' 'PLEX_ALLOW=192.0.2.0/24' 'SSH_PORT=2222' 'SSH_ALLOW=198.51.100.25' 'ALLOW_TCP=192.0.2.10 443' 'ALLOW_UDP=2001:db8:1::/64 123' > "$work/config"
+SSH_CONNECTION='198.51.100.25 50000 192.0.2.5 2222' render_rules "$work/config" > "$work/rules"
+grep -Fq 'ip saddr { 192.0.2.10/32 } tcp dport 443 accept' "$work/rules"
+grep -Fq 'ip6 saddr { 2001:db8:1::/64 } udp dport 123 accept' "$work/rules"
+! grep -Eq '^[[:space:]]+ip6? saddr .* } accept$' "$work/rules"
+printf '%s\n' 'ALLOW_TCP=0.0.0.0/0 443' >> "$work/config"
+if render_rules "$work/config" >/dev/null; then exit 1; fi
+sed -i '$d' "$work/config"
+printf '%s\n' 'ALLOW_UDP=192.0.2.1 65536' >> "$work/config"
+if render_rules "$work/config" >/dev/null; then exit 1; fi
+echo "PASS: explicit TCP and UDP allowlists; unrestricted and invalid ports rejected"
+cat > "$work/bin/ip" <<'MOCK'
+#!/usr/bin/env bash
+cat <<'JSON'
+[{"ifname":"ens18","addr_info":[{"scope":"global","local":"192.0.2.12","prefixlen":27},{"scope":"global","local":"192.0.2.13","prefixlen":27},{"scope":"global","local":"2001:db8:1::2","prefixlen":64},{"scope":"link","local":"fe80::1","prefixlen":64}]},{"ifname":"lo","addr_info":[{"scope":"global","local":"127.0.0.1","prefixlen":8}]}]
+JSON
+MOCK
+chmod +x "$work/bin/ip"
+(
+    CONF="$work/wizard.conf"
+    printf '%s\n' 'SSH_PORT=22' > "$CONF"
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\ny\nn\ny\nn\nn\nn\ny\n198.51.100.80\ny\nn\nn' > "$work/wizard-log"
+    grep -Fxq 'SSH_PORT=2222' "$CONF"
+    grep -Fxq 'SSH_ALLOW=198.51.100.25/32' "$CONF"
+    grep -Fxq 'PLEX_ALLOW=192.0.2.0/27' "$CONF"
+    grep -Fxq 'PLEX_ALLOW=198.51.100.80/32' "$CONF"
+    ! grep -q '2001:db8:1::/64' "$CONF"
+    ! grep -q 'SSH_ALLOW=192.0.2.0/27' "$CONF"
+    test "$(grep -c 'Interface ens18: 192.0.2.' "$work/wizard-log")" = 1
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' render_rules "$CONF" > "$work/wizard-rules"
+    printf '%s\n' 'SSH_PORT=22' > "$CONF"
+    cp "$CONF" "$work/before"
+    SSH_CONNECTION= suggest_allowlist <<< $'n\nn\nn\nn\nn'
+    cmp "$work/before" "$CONF"
+    if SSH_CONNECTION= suggest_allowlist <<< y; then exit 1; fi
+    cmp "$work/before" "$CONF"
+)
+echo "PASS: SSH source and port, interface network suggestions, manual IP entry, opt-in only, EOF"
 # No host changes: mock editor/apply and the installed command.
 interactive_session() { return 0; }
 CMD="$work/manager"
@@ -67,6 +106,7 @@ configure_after_setup </dev/null
 test "$(cat "$CONFIGURE_LOG")" = configure
 require_host() { :; }
 safe_config() { :; }
+suggest_allowlist() { :; }
 nano() { echo editor >> "$CONFIGURE_LOG"; }
 apply_rules() { echo apply >> "$CONFIGURE_LOG"; }
 configure_rules
