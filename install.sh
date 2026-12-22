@@ -917,10 +917,10 @@ configure_storage() {
                 while true; do
 
                     read -rp \
-                        "Keep current storage IP? [Y/n]: " \
+                        "Keep current storage IP? [y/N]: " \
                         INPUT </dev/tty || return 1
 
-                    case "${INPUT:-Y}" in
+                    case "${INPUT:-N}" in
 
                         y|Y|yes|YES)
                             break
