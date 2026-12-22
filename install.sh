@@ -797,17 +797,31 @@ prompt_address() {
     done
 }
 
+retry_or_skip_nas() {
+    local choice
+    while read -r -p 'Retry or skip NAS setup? [R/S]: ' choice; do
+        case "${choice,,}" in
+            r|retry) return 0 ;;
+            s|skip) return 1 ;;
+            *) echo "Choose R to retry or S to skip." ;;
+        esac
+    done
+    return 1
+}
+
 configure_storage() {
 
     load_config || return 1
     pause_recovery || return 1
 
-    if mountpoint -q "$MOUNT"; then
-        if ! timeout -k 5 30 umount "$MOUNT"; then
-            log "Existing mount is busy."
-            return 1
+    while mountpoint -q "$MOUNT"; do
+        if timeout -k 5 30 umount "$MOUNT"; then break; fi
+        log "Existing NAS mount is busy."
+        if ! retry_or_skip_nas </dev/tty; then
+            skip_config
+            return $?
         fi
-    fi
+    done
 
     ENABLED=no
     save_config || return 1
@@ -816,11 +830,11 @@ configure_storage() {
     echo "=========================================="
     echo "       STORAGE CONFIGURATION"
     echo "=========================================="
-    echo "Maximum authentication attempts: 3"
+    echo "After a failed authentication or mount, choose Retry or Skip."
     echo "Enter S to skip storage configuration."
     echo
 
-    local ATTEMPT
+    local ATTEMPT=0
     local INPUT
     local DISCOVERY
     local DISCOVERY_RC
@@ -837,13 +851,14 @@ configure_storage() {
 
     if [ "$RESULT" -ne 0 ]; then
         skip_config
-        return 0
+        return $?
     fi
 
-    for ATTEMPT in 1 2 3; do
+    while true; do
+        ATTEMPT=$((ATTEMPT + 1))
 
         echo
-        echo "===== AUTHENTICATION $ATTEMPT OF 3 ====="
+        echo "===== AUTHENTICATION ATTEMPT $ATTEMPT ====="
         echo "Storage IP: $NAS_IP"
 
         read -rp "Username: " NAS_USER </dev/tty \
@@ -852,7 +867,7 @@ configure_storage() {
         case "$NAS_USER" in
             s|S)
                 skip_config
-                return 0
+                return $?
                 ;;
         esac
 
@@ -909,52 +924,54 @@ configure_storage() {
 
         if [ "$DISCOVERY_RC" -ne 0 ]; then
 
-            if [ "$ATTEMPT" -lt 3 ]; then
-
-                echo
-                echo "Current storage IP: $NAS_IP"
-
-                while true; do
-
-                    read -rp \
-                        "Keep current storage IP? [y/N]: " \
-                        INPUT </dev/tty || return 1
-
-                    case "${INPUT:-N}" in
-
-                        y|Y|yes|YES)
-                            break
-                            ;;
-
-                        n|N|no|NO)
-
-                            prompt_address
-                            RESULT=$?
-
-                            if [ "$RESULT" -ne 0 ]; then
-                                skip_config
-                                return 0
-                            fi
-
-                            break
-                            ;;
-
-                        s|S)
-                            skip_config
-                            return 0
-                            ;;
-
-                        *)
-                            echo "Please enter Y or N."
-                            ;;
-                    esac
-
-                done
-
-                echo
-                echo "Please enter your credentials again."
-
+            if ! retry_or_skip_nas </dev/tty; then
+                skip_config
+                return $?
             fi
+
+
+            echo
+            echo "Current storage IP: $NAS_IP"
+
+            while true; do
+
+                read -rp \
+                    "Keep current storage IP? [y/N]: " \
+                    INPUT </dev/tty || return 1
+
+                case "${INPUT:-N}" in
+
+                    y|Y|yes|YES)
+                        break
+                        ;;
+
+                    n|N|no|NO)
+
+                        prompt_address
+                        RESULT=$?
+
+                        if [ "$RESULT" -ne 0 ]; then
+                            skip_config
+                            return $?
+                        fi
+
+                        break
+                        ;;
+
+                    s|S)
+                        skip_config
+                        return $?
+                        ;;
+
+                    *)
+                        echo "Please enter Y or N."
+                        ;;
+                esac
+
+            done
+
+            echo
+            echo "Please enter your credentials again."
 
             continue
 
@@ -1003,7 +1020,7 @@ configure_storage() {
 
                 s|S)
                     skip_config
-                    return 0
+                    return $?
                     ;;
 
                 m|M)
@@ -1053,43 +1070,28 @@ configure_storage() {
             echo
             echo "===== MOUNTING STORAGE ====="
 
-            if connect_storage; then
+            while true; do
+                if connect_storage; then
+                    echo
+                    echo "PASS: Storage configuration successful."
+                    resume_recovery || return 1
+                    systemctl start --no-block plex-nas.service || return 1
+                    return 0
+                fi
 
                 echo
-                echo "PASS: Storage configuration successful."
-
-                resume_recovery
-
-                systemctl start --no-block \
-                    plex-nas.service
-
-            else
-
-                echo
-                echo "WARNING: Initial mount failed."
-                echo "Configuration has been saved."
-                echo "Automatic recovery will retry."
-
-                resume_recovery
-
-            fi
-
-            return 0
+                echo "WARNING: NAS mount failed."
+                if ! retry_or_skip_nas </dev/tty; then
+                    skip_config
+                    return $?
+                fi
+                echo "Retrying the NAS mount..."
+            done
 
         done
 
     done
 
-    echo
-    echo "=========================================="
-    echo "   THREE AUTHENTICATION ATTEMPTS FAILED"
-    echo "=========================================="
-    echo "Skipping storage configuration."
-    echo "Installation will continue."
-
-    skip_config
-
-    return 0
 }
 
 # ==========================================
