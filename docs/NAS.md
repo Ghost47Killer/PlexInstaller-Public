@@ -1,0 +1,43 @@
+# NAS setup and recovery
+
+## Configure storage
+
+If you skipped NAS setup during installation, run:
+
+```bash
+sudo plex-nas configure
+```
+
+Enter the NAS address and credentials in the interactive wizard. Read-only storage is the default. Plex remains stopped until the configured share passes its checks.
+
+## Change settings later
+
+The root-only configuration file is `/etc/plex-nas.conf`. Open it with:
+
+```bash
+sudo plex-nas edit
+```
+
+For an existing enabled NAS configuration, apply changes using `sudo plex-nas restart`. This may interrupt playback briefly. For a new NAS configuration, use the wizard above. Do not share this configuration file, as it contains NAS credentials.
+
+## Management commands
+
+| Command | Purpose |
+| --- | --- |
+| `sudo plex-nas status` | Show Plex and storage status. |
+| `sudo plex-nas configure` | Run the NAS setup wizard. |
+| `sudo plex-nas edit` | Edit the existing configuration. |
+| `sudo plex-nas restart` | Reconnect storage and apply settings. |
+| `sudo plex-nas test` | Test the storage connection. |
+| `sudo plex-nas logs` | Show recovery logs. |
+| `sudo plex-nas live` | Follow live recovery logs. |
+| `sudo plex-nas plexlogs` | Show Plex logs. |
+| `sudo plex-nas start` | Enable automatic recovery. |
+| `sudo plex-nas stop` | Disable recovery and stop Plex. |
+| `sudo plex-nas version` | Show the installed manager version. |
+
+## Automatic recovery
+
+Healthy storage checks default to 60 seconds, retries to 15 seconds, and transient failures on a correctly mounted, safe share require three consecutive failures before stopping Plex. Missing or unsafe mounts stop Plex on the next due check; the recovery manager retries storage and resumes Plex when safe. The CIFS echo interval defaults to 10 seconds, and authentication failures are backed off up to 15 minutes. These are configured intervals, not guaranteed recovery times.
+
+[Back to documentation home](../README.md)
