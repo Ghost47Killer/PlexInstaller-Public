@@ -1,0 +1,1427 @@
+#!/usr/bin/env bash
+# Standalone Plex + NAS installer for Debian/systemd, with in-place managed upgrade.
+set -Eeuo pipefail
+umask 077
+
+VERSION=1.5
+BASE=
+CONF=/etc/plex-nas.conf
+MANAGER=/usr/local/sbin/plex-nas
+MANAGED=(
+    /etc/plex-nas.conf
+    /usr/local/sbin/plex-nas
+    /etc/systemd/system/plex-nas.service
+    /etc/systemd/system/plex-nas.timer
+    /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf
+    /etc/systemd/system/plexmediaserver.service
+    /etc/apt/sources.list.d/plex.list
+    /etc/apt/keyrings/plexmediaserver.v2.gpg
+    /run/plex-nas/state
+)
+UNITS=(plex-nas.timer plex-nas.service plexmediaserver.service)
+declare -A WAS_ACTIVE WAS_ENABLED
+BACKUP= STAGE= TRANSACTION=0 COMMITTED=0
+MODE=auto CONFIGURE=1
+MOUNT_EXISTED=no MOUNT_MODE= MOUNT_OWNER=
+
+fail() { echo "ERROR: $*" >&2; return 1; }
+usage() {
+    cat <<'USAGE'
+PlexInstaller v1.5
+  bash install.sh [--install | --upgrade] [--no-configure]
+  --install       Initial installation (no older version required).
+  --upgrade       Upgrade existing managed setup; no APT or NAS wizard.
+  --no-configure  Install with storage disabled; configure later.
+No option automatically selects upgrade if both managed files exist.
+USAGE
+}
+
+backup_state() {
+    BACKUP=$(mktemp -d "$BASE/root/plex-nas-backups/v1.5-XXXXXXXX")
+    chmod 700 "$BACKUP"
+    local path unit state
+    for path in "${MANAGED[@]}"; do
+        if [[ -e "$BASE$path" || -L "$BASE$path" ]]; then
+            mkdir -p "$BACKUP/files$(dirname "$path")"
+            cp -a -- "$BASE$path" "$BACKUP/files$path"
+        fi
+    done
+    for unit in "${UNITS[@]}"; do
+        state=$(systemctl is-active "$unit" 2>/dev/null || true)
+        case "$state" in
+            active) WAS_ACTIVE[$unit]=yes;;
+            inactive|failed|unknown|not-found|'') WAS_ACTIVE[$unit]=no;;
+            *) fail "Service $unit is transitioning ($state). Retry once idle."; return 1;;
+        esac
+        state=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+        # Refuse to override a custom/masked unit rather than guess at restoration.
+        case "$state" in enabled|enabled-runtime|disabled|static|indirect|not-found|'') ;;
+            *) fail "Unsupported service enablement state for $unit: $state"; return 1;;
+        esac
+        WAS_ENABLED[$unit]=${state:-not-found}
+        printf '%s %s %s\n' "$unit" "${WAS_ENABLED[$unit]}" "${WAS_ACTIVE[$unit]}" >> "$BACKUP/service-state"
+    done
+    printf '%s\n' "${MANAGED[@]}" > "$BACKUP/managed-paths"
+    if [[ "$MODE" == install && -d "$BASE/mnt/Plex" ]]; then
+        MOUNT_EXISTED=yes
+        MOUNT_MODE=$(stat -c %a "$BASE/mnt/Plex")
+        MOUNT_OWNER=$(stat -c %u:%g "$BASE/mnt/Plex")
+        printf '%s %s\n' "$MOUNT_MODE" "$MOUNT_OWNER" > "$BACKUP/mount-dir-state"
+    fi
+    echo "Backup: $BACKUP"
+}
+
+# Only replace known regular files, via a same-directory temporary.
+publish_file() {
+    local src="$1" path="$2" mode="$3" dest temp
+    dest="$BASE$path"
+    [[ ! -L "$dest" && ! -d "$dest" ]] || { fail "Refusing to replace non-regular path $path"; return 1; }
+    mkdir -p "$(dirname "$dest")"
+    temp=$(mktemp "$(dirname "$dest")/.plex-install.XXXXXXXX")
+    if ! install -m "$mode" "$src" "$temp" || ! mv -fT "$temp" "$dest"; then
+        rm -f -- "$temp"; return 1
+    fi
+}
+
+rollback() {
+    # Caller disables errexit; collect each restoration failure.
+    local path unit failed=0 original
+    echo "Restoring the previous managed files and service state." >&2
+    for unit in "${UNITS[@]}"; do
+        if systemctl is-active --quiet "$unit"; then systemctl stop "$unit" || failed=1; fi
+    done
+    # Remove enablement links created during this transaction before restoring files.
+    for unit in plex-nas.timer plexmediaserver.service; do
+        systemctl disable "$unit" >/dev/null 2>&1 || true
+    done
+    for path in "${MANAGED[@]}"; do
+        original="$BACKUP/files$path"
+        if [[ -e "$original" || -L "$original" ]]; then
+            mkdir -p "$(dirname "$BASE$path")" || failed=1
+            # Each path was backed up as a known file/symlink, never a directory.
+            if [[ -d "$BASE$path" && ! -L "$BASE$path" ]]; then failed=1; continue; fi
+            rm -f -- "$BASE$path" && cp -a -- "$original" "$BASE$path" || failed=1
+        else
+            rm -f -- "$BASE$path" || failed=1
+        fi
+    done
+    if [[ "$MODE" == install ]] && [[ -d "$BASE/mnt/Plex" ]]; then
+        if findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
+            echo "Mount now active; not modifying its directory." >&2; failed=1
+        elif [[ "$MOUNT_EXISTED" == yes ]]; then
+            chown "$MOUNT_OWNER" "$BASE/mnt/Plex" && chmod "$MOUNT_MODE" "$BASE/mnt/Plex" || failed=1
+        else
+            rmdir "$BASE/mnt/Plex" || failed=1
+        fi
+    fi
+    systemctl daemon-reload || failed=1
+    for unit in "${UNITS[@]}"; do
+        case "${WAS_ENABLED[$unit]}" in
+            enabled) systemctl enable "$unit" || failed=1;;
+            enabled-runtime) systemctl enable --runtime "$unit" || failed=1;;
+            disabled|not-found)
+                # A failed fresh package installation can leave new enablement links.
+                # If the unit now exists, explicitly disable it after restoration.
+                if [[ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" == enabled* ]]; then systemctl disable "$unit" || failed=1; fi;;
+        esac
+    done
+    # Restore recovery last. A pre-existing Plex instance starts against the
+    # original mount; installer has not unmounted or edited it.
+    for unit in plexmediaserver.service plex-nas.service plex-nas.timer; do
+        if [[ "${WAS_ACTIVE[$unit]}" == yes ]]; then systemctl start "$unit" || failed=1; fi
+    done
+    if (( failed )); then
+        echo "Rollback incomplete. Retain $BACKUP; inspect service-state before retrying." >&2
+        return 1
+    fi
+    echo "Managed files and prior service state restored. APT packages are not rolled back." >&2
+}
+
+finish() {
+    local code=$?
+    trap - EXIT INT TERM
+    if (( TRANSACTION && ! COMMITTED )); then
+        set +e
+        rollback || code=1
+        (( code != 0 )) || code=1
+    fi
+    if [[ -n "$STAGE" ]]; then rm -rf -- "$STAGE"; fi
+    exit "$code"
+}
+
+check_prerequisites() {
+    local cmd path
+    for cmd in systemctl findmnt flock stat install mktemp; do command -v "$cmd" >/dev/null || { fail "Missing required Debian base command: $cmd"; return 1; }; done
+    [[ "$(ps -p 1 -o comm=)" == systemd ]] || { fail "Run on a booted Debian systemd VM."; return 1; }
+    # Only these specific managed paths may be changed.
+    for path in "${MANAGED[@]}"; do
+        [[ ! -d "$BASE$path" || -L "$BASE$path" ]] || { fail "Unexpected directory at $path"; return 1; }
+    done
+    if [[ -L "$BASE$CONF" || -L "$BASE$MANAGER" ]]; then fail "Refusing symlinked manager or configuration."; return 1; fi
+    if systemctl is-active --quiet plex-nas-mount.service; then fail "Legacy mount service is active; stop and review it before migrating."; return 1; fi
+    if [[ "$MODE" == install && ( -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ) ]]; then fail "Unexpected /mnt/Plex path."; return 1; fi
+    # A legacy fstab/manual mount is not owned by this installer; don't erase or remount it.
+    if [[ "$MODE" == install ]] && { findmnt -n -M /mnt/Plex >/dev/null 2>&1 || awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; }; then
+        fail "/mnt/Plex already has a mount or fstab entry. Resolve it deliberately before initial setup."; return 1
+    fi
+    if [[ "$MODE" == install && -d "$BASE/mnt/Plex" ]] && [[ -n "$(find "$BASE/mnt/Plex" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then fail "/mnt/Plex is not empty."; return 1; fi
+}
+
+package_installed() { [[ "$(dpkg-query -W -f='${db:Status-Status}' plexmediaserver 2>/dev/null || true)" == installed ]]; }
+verify_plex_key() {
+    local fingerprints
+    fingerprints=$(gpg --batch --show-keys --with-colons "$1" | awk -F: '$1=="pub"{primary=1;next} $1=="fpr"&&primary{print $10;primary=0}') || return 1
+    [[ "$fingerprints" == 6EFFEB478A6559D75C7C4FE706C521790B9CFFDE ]]
+}
+install_dependencies() {
+    export DEBIAN_FRONTEND=noninteractive
+    # Never remove unrelated sources and never implicitly upgrade existing Plex.
+    local file
+    for file in "$BASE"/etc/apt/sources.list.d/plex*; do
+        [[ ! -e "$file" || "$file" == "$BASE/etc/apt/sources.list.d/plex.list" ]] || { fail "Another Plex APT source exists: $file"; return 1; }
+    done
+    apt-get update
+    apt-get install -y ca-certificates curl gnupg cifs-utils smbclient netcat-openbsd nano util-linux iproute2
+    # Verify exactly one primary key, not merely the first key in a bundle.
+    curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://downloads.plex.tv/plex-keys/PlexSign.v2.key -o "$STAGE/plex.key"
+    verify_plex_key "$STAGE/plex.key" || { fail "Plex signing key verification failed."; return 1; }
+    gpg --batch --yes --dearmor -o "$STAGE/plex.gpg" "$STAGE/plex.key"
+    publish_file "$STAGE/plex.gpg" /etc/apt/keyrings/plexmediaserver.v2.gpg 644
+    printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' > "$STAGE/plex.list"
+    publish_file "$STAGE/plex.list" /etc/apt/sources.list.d/plex.list 644
+    apt-get update
+    if ! package_installed; then
+        # Prevent package post-install from launching an unconfigured server.
+        systemctl mask plexmediaserver.service
+        apt-get install -y plexmediaserver
+        systemctl unmask plexmediaserver.service
+    fi
+    package_installed || { fail "Plex package installation did not complete."; return 1; }
+    id plex >/dev/null
+}
+
+validate_existing() {
+    local cmd
+    package_installed || { fail "Existing managed setup has no installed Plex package."; return 1; }
+    for cmd in mount.cifs smbclient nc setpriv timeout ip; do command -v "$cmd" >/dev/null || { fail "Existing install is missing $cmd. Install the missing dependency before upgrading."; return 1; }; done
+    [[ "$(stat -c '%u:%a' "$BASE$CONF")" == '0:600' ]] || { fail "Existing config must be root-owned and mode 600."; return 1; }
+    bash "$STAGE/manager" validate-config
+}
+
+stage_payload() {
+    STAGE=$(mktemp -d "$BASE/tmp/plex-installer.XXXXXXXX")
+    cat > "$STAGE/manager" <<'MANAGER'
+#!/bin/bash
+
+set -u
+umask 077
+VERSION=1.5
+
+CONF="/etc/plex-nas.conf"
+MOUNT="/mnt/Plex"
+CRED=""
+
+log() {
+    echo "[$(date '+%F %T')] $*"
+}
+
+cleanup() {
+    if [ -n "$CRED" ]; then
+        rm -f -- "$CRED"
+    fi
+}
+
+trap cleanup EXIT
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run using sudo."
+    exit 1
+fi
+
+# ==========================================
+# CONFIGURATION MANAGEMENT
+# ==========================================
+
+load_config() {
+
+    ENABLED=no
+    NAS_IP=""
+    NAS_SHARE=""
+    NAS_USER=""
+    NAS_PASSWORD=""
+    NAS_DOMAIN=""
+    SMB_VERSION=default
+    ACCESS_MODE=ro
+    CONNECT_TIMEOUT=5
+    DISCOVERY_TIMEOUT=20
+    MOUNT_TIMEOUT=30
+    READ_TIMEOUT=10
+    HEALTHY_INTERVAL=60
+    RETRY_INTERVAL=15
+    FAILURE_THRESHOLD=3
+    ECHO_INTERVAL=10
+    AUTH_BACKOFF_MAX=900
+
+    if [ ! -f "$CONF" ] || [ -L "$CONF" ]; then
+        log "Configuration file missing."
+        return 1
+    fi
+
+    # Read configuration without executing it.
+
+    while IFS= read -r LINE || [ -n "$LINE" ]; do
+
+        case "$LINE" in
+            \#*|"") continue ;;
+        esac
+
+        KEY="${LINE%%=*}"
+        VALUE="${LINE#*=}"
+
+        case "$KEY" in
+            ENABLED|NAS_IP|NAS_SHARE|NAS_USER|\
+            NAS_PASSWORD|NAS_DOMAIN|SMB_VERSION|\
+            ACCESS_MODE|CONNECT_TIMEOUT|\
+            DISCOVERY_TIMEOUT|MOUNT_TIMEOUT|READ_TIMEOUT|\
+            HEALTHY_INTERVAL|RETRY_INTERVAL|FAILURE_THRESHOLD|\
+            ECHO_INTERVAL|AUTH_BACKOFF_MAX)
+
+                printf -v "$KEY" '%s' "$VALUE"
+                ;;
+        esac
+
+    done < "$CONF"
+
+    SOURCE="//$NAS_IP/$NAS_SHARE"
+    case "$ENABLED" in yes|no) ;; *) log "Invalid ENABLED value."; return 1;; esac
+
+    return 0
+}
+
+valid_address() {
+
+    local ADDRESS="$1"
+
+    if [ -z "$ADDRESS" ]; then
+        return 1
+    fi
+
+    if [[ "$ADDRESS" == -* ]] ||
+       [[ "$ADDRESS" == */* ]] ||
+       [[ "$ADDRESS" =~ [[:space:]] ]]; then
+        return 1
+    fi
+
+    return 0
+}
+
+validate_config() {
+
+    if [ "$ENABLED" != yes ]; then
+        log "Storage configuration is disabled."
+        return 1
+    fi
+
+    if ! valid_address "$NAS_IP"; then
+        log "Invalid storage address."
+        return 1
+    fi
+
+    if [ -z "$NAS_USER" ] ||
+       [ -z "$NAS_SHARE" ]; then
+
+        log "Missing username or shared folder."
+        return 1
+    fi
+
+    if [[ "$NAS_SHARE" == */* ]]; then
+        log "Invalid shared folder name."
+        return 1
+    fi
+
+    case "$ACCESS_MODE" in
+        ro|rw) ;;
+        *)
+            log "ACCESS_MODE must be ro or rw."
+            return 1
+            ;;
+    esac
+
+    case "$SMB_VERSION" in
+        default|3.1.1|3.0|2.1) ;;
+        *)
+            log "Invalid SMB_VERSION."
+            return 1
+            ;;
+    esac
+
+    for KEY in CONNECT_TIMEOUT DISCOVERY_TIMEOUT \
+        MOUNT_TIMEOUT READ_TIMEOUT HEALTHY_INTERVAL RETRY_INTERVAL \
+        FAILURE_THRESHOLD ECHO_INTERVAL AUTH_BACKOFF_MAX
+    do
+        if ! [[ "${!KEY}" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            log "Invalid timeout: $KEY"
+            return 1
+        fi
+    done
+
+    return 0
+}
+
+save_config() {
+
+    local TMP
+
+    TMP=$(mktemp /etc/.plex-nas.conf.XXXXXX) || return 1
+
+    cat > "$TMP" <<EOF
+# ==========================================
+# PLEX STORAGE CONFIGURATION
+# ==========================================
+# Interactive setup: sudo plex-nas configure
+# Manual editing:    sudo plex-nas edit
+# Apply changes:     sudo plex-nas restart
+#
+# Do not surround values with quotation marks.
+# ==========================================
+
+# Enable automatic recovery: yes or no
+ENABLED=$ENABLED
+
+# Storage IP address
+NAS_IP=$NAS_IP
+
+# Storage username
+NAS_USER=$NAS_USER
+
+# Storage password
+NAS_PASSWORD=$NAS_PASSWORD
+
+# Optional SMB domain
+NAS_DOMAIN=$NAS_DOMAIN
+
+# Shared folder name
+NAS_SHARE=$NAS_SHARE
+
+# SMB version: default, 3.1.1, 3.0, 2.1
+SMB_VERSION=$SMB_VERSION
+
+# Access mode: ro or rw
+ACCESS_MODE=$ACCESS_MODE
+
+# Timeouts in seconds
+CONNECT_TIMEOUT=$CONNECT_TIMEOUT
+DISCOVERY_TIMEOUT=$DISCOVERY_TIMEOUT
+MOUNT_TIMEOUT=$MOUNT_TIMEOUT
+READ_TIMEOUT=$READ_TIMEOUT
+
+# Recovery policy (seconds)
+HEALTHY_INTERVAL=$HEALTHY_INTERVAL
+RETRY_INTERVAL=$RETRY_INTERVAL
+FAILURE_THRESHOLD=$FAILURE_THRESHOLD
+ECHO_INTERVAL=$ECHO_INTERVAL
+AUTH_BACKOFF_MAX=$AUTH_BACKOFF_MAX
+EOF
+    if [ "$?" -ne 0 ]; then rm -f -- "$TMP"; return 1; fi
+
+    chmod 600 "$TMP" && chown root:root "$TMP" && mv -f "$TMP" "$CONF" || { rm -f -- "$TMP"; return 1; }
+
+    log "Configuration saved."
+}
+
+create_credentials() {
+
+    cleanup
+
+    CRED=$(mktemp /run/plex-nas-credentials.XXXXXX) || return 1
+
+    chmod 600 "$CRED" || return 1
+
+    printf 'username=%s\npassword=%s\n' \
+        "$NAS_USER" "$NAS_PASSWORD" > "$CRED" || return 1
+
+    if [ -n "$NAS_DOMAIN" ]; then
+        printf 'domain=%s\n' "$NAS_DOMAIN" >> "$CRED" || return 1
+    fi
+}
+
+# ==========================================
+# MOUNT MANAGEMENT
+# ==========================================
+
+# Mount identity and security options are checked separately from I/O health.
+# An incorrect or unsafe mount never qualifies for the transient failure grace.
+mount_safe() {
+    local current_source options flag
+    current_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || return 1
+    [ "$current_source" = "$SOURCE" ] || return 1
+    options=$(findmnt -n -M "$MOUNT" -t cifs -o VFS-OPTIONS) || return 1
+    for flag in "$ACCESS_MODE" nosuid nodev noexec; do
+        case ",$options," in *",$flag,"*) ;; *) return 1;; esac
+    done
+    case "$ACCESS_MODE:$options" in
+        ro:*) [[ ",$options," != *,rw,* ]] || return 1 ;;
+        rw:*) [[ ",$options," != *,ro,* ]] || return 1 ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_mount() {
+    mount_safe || return 1
+    timeout -k 3 "$READ_TIMEOUT" \
+        setpriv --reuid=plex --regid=plex --init-groups ls -AU "$MOUNT" \
+        >/dev/null 2>&1
+}
+
+connect_storage() {
+
+    load_config || return 1
+    validate_config || return 1
+
+    if ! nc -z -w "$CONNECT_TIMEOUT" \
+        "$NAS_IP" 445; then
+
+        log "Storage SMB port 445 unavailable."
+        return 1
+    fi
+
+    if verify_mount; then
+        log "Storage mounted and accessible."
+        return 0
+    fi
+
+    if mountpoint -q "$MOUNT"; then
+        local mounted_source
+        mounted_source=$(findmnt -n -M "$MOUNT" -t cifs -o SOURCE) || mounted_source=""
+        if [ "$mounted_source" != "$SOURCE" ]; then
+            log "Unexpected mount at $MOUNT; Plex must stay stopped. Review the mount manually."
+            return 1
+        fi
+
+        log "Existing mount requires recovery."
+
+        systemctl stop plexmediaserver.service \
+            || return 1
+
+        if ! timeout -k 5 30 umount "$MOUNT"; then
+            log "Mount is busy. Will retry later."
+            return 1
+        fi
+    fi
+
+    mkdir -p "$MOUNT" && chmod 000 "$MOUNT" || return 1
+
+    create_credentials || return 1
+
+    PLEX_UID=$(id -u plex)
+    PLEX_GID=$(id -g plex)
+
+    OPTIONS="credentials=$CRED"
+    OPTIONS="$OPTIONS,uid=$PLEX_UID,gid=$PLEX_GID"
+    OPTIONS="$OPTIONS,file_mode=0644,dir_mode=0755"
+    OPTIONS="$OPTIONS,$ACCESS_MODE"
+    OPTIONS="$OPTIONS,nosuid,nodev,noexec"
+    OPTIONS="$OPTIONS,cache=strict,echo_interval=$ECHO_INTERVAL"
+
+    if [ "$SMB_VERSION" != default ]; then
+        OPTIONS="$OPTIONS,vers=$SMB_VERSION"
+    fi
+
+    log "Mounting $SOURCE to $MOUNT"
+
+    local MOUNT_OUTPUT
+    MOUNT_OUTPUT=$(timeout -k 5 "$MOUNT_TIMEOUT" \
+        mount -t cifs "$SOURCE" "$MOUNT" \
+        -o "$OPTIONS" 2>&1)
+    RESULT=$?
+    if [ "$RESULT" -ne 0 ]; then
+        printf '%s\n' "$MOUNT_OUTPUT"
+        if grep -qiE 'permission denied|error\(13\)|logon.failure|access.denied' <<< "$MOUNT_OUTPUT"; then
+            return_auth=1
+        fi
+    fi
+
+    cleanup
+    CRED=""
+
+    if [ "$RESULT" -ne 0 ]; then
+        log "Mount failed. Exit code: $RESULT"
+        return 1
+    fi
+
+    # One lightweight safety check.
+    # No additional installation retry loop.
+
+    if verify_mount; then
+        log "PASS: Storage mounted successfully."
+        log "PASS: Plex can access the shared folder."
+        return 0
+    fi
+
+    log "Mount or permission verification failed."
+
+    timeout -k 5 30 umount "$MOUNT" || true
+
+    return 1
+}
+
+pause_recovery() {
+
+    systemctl stop plex-nas.timer || return 1
+    systemctl stop plex-nas.service || return 1
+    systemctl stop plexmediaserver.service || return 1
+    rm -f /run/plex-nas/state
+}
+
+resume_recovery() {
+
+    rm -f /run/plex-nas/state
+    systemctl reset-failed plex-nas.service \
+        2>/dev/null || true
+
+    systemctl reset-failed plexmediaserver.service \
+        2>/dev/null || true
+
+    systemctl enable --now plex-nas.timer
+}
+
+skip_config() {
+
+    ENABLED=no
+    NAS_PASSWORD=""
+
+    save_config || return 1
+
+    cleanup
+    CRED=""
+
+    systemctl disable --now plex-nas.timer \
+        2>/dev/null || true
+
+    log "Storage configuration skipped."
+    log "Automatic connection attempts disabled."
+    log "Run sudo plex-nas configure when ready."
+
+    return 0
+}
+
+# ==========================================
+# INTERACTIVE STORAGE SETUP
+# ==========================================
+
+prompt_address() {
+
+    local INPUT
+
+    while true; do
+
+        read -rp "Storage IP: " INPUT </dev/tty \
+            || return 1
+
+        case "$INPUT" in
+            s|S)
+                return 2
+                ;;
+        esac
+
+        if valid_address "$INPUT"; then
+            NAS_IP="$INPUT"
+            return 0
+        fi
+
+        echo "Invalid storage address. Try again."
+
+    done
+}
+
+configure_storage() {
+
+    load_config || return 1
+    pause_recovery || return 1
+
+    if mountpoint -q "$MOUNT"; then
+        if ! timeout -k 5 30 umount "$MOUNT"; then
+            log "Existing mount is busy."
+            return 1
+        fi
+    fi
+
+    ENABLED=no
+    save_config || return 1
+
+    echo
+    echo "=========================================="
+    echo "       STORAGE CONFIGURATION"
+    echo "=========================================="
+    echo "Maximum authentication attempts: 3"
+    echo "Enter S to skip storage configuration."
+    echo
+
+    local ATTEMPT
+    local INPUT
+    local DISCOVERY
+    local DISCOVERY_RC
+    local CHOICE
+    local SELECTED
+    local RESULT
+    local i
+    local -a SHARES
+
+    # Do not suggest or prefill a storage IP.
+
+    prompt_address
+    RESULT=$?
+
+    if [ "$RESULT" -ne 0 ]; then
+        skip_config
+        return 0
+    fi
+
+    for ATTEMPT in 1 2 3; do
+
+        echo
+        echo "===== AUTHENTICATION $ATTEMPT OF 3 ====="
+        echo "Storage IP: $NAS_IP"
+
+        read -rp "Username: " NAS_USER </dev/tty \
+            || return 1
+
+        case "$NAS_USER" in
+            s|S)
+                skip_config
+                return 0
+                ;;
+        esac
+
+        read -rsp "Password: " NAS_PASSWORD </dev/tty \
+            || return 1
+
+        echo
+
+        read -rp "SMB domain (optional): " \
+            NAS_DOMAIN </dev/tty || return 1
+
+        DISCOVERY_RC=1
+        DISCOVERY=""
+
+        if [ -z "$NAS_USER" ]; then
+
+            log "FAILED: Username cannot be empty."
+
+        elif ! nc -z -w "$CONNECT_TIMEOUT" \
+            "$NAS_IP" 445; then
+
+            log "FAILED: Storage SMB connection unavailable."
+            echo "Check the storage IP and TCP port 445."
+
+        else
+
+            log "PASS: Storage SMB port reachable."
+
+            create_credentials || return 1
+
+            echo "Authenticating and discovering shared folders..."
+
+            DISCOVERY=$(timeout -k 3 "$DISCOVERY_TIMEOUT" \
+                smbclient -g -L "$NAS_IP" \
+                -A "$CRED" 2>&1)
+
+            DISCOVERY_RC=$?
+
+            cleanup
+            CRED=""
+
+            if [ "$DISCOVERY_RC" -ne 0 ]; then
+
+                log "FAILED: Authentication or share discovery."
+                printf '%s\n' "$DISCOVERY"
+
+            fi
+
+        fi
+
+        # ==================================
+        # FAILED AUTHENTICATION
+        # ==================================
+
+        if [ "$DISCOVERY_RC" -ne 0 ]; then
+
+            if [ "$ATTEMPT" -lt 3 ]; then
+
+                echo
+                echo "Current storage IP: $NAS_IP"
+
+                while true; do
+
+                    read -rp \
+                        "Keep current storage IP? [Y/n]: " \
+                        INPUT </dev/tty || return 1
+
+                    case "${INPUT:-Y}" in
+
+                        y|Y|yes|YES)
+                            break
+                            ;;
+
+                        n|N|no|NO)
+
+                            prompt_address
+                            RESULT=$?
+
+                            if [ "$RESULT" -ne 0 ]; then
+                                skip_config
+                                return 0
+                            fi
+
+                            break
+                            ;;
+
+                        s|S)
+                            skip_config
+                            return 0
+                            ;;
+
+                        *)
+                            echo "Please enter Y or N."
+                            ;;
+                    esac
+
+                done
+
+                echo
+                echo "Please enter your credentials again."
+
+            fi
+
+            continue
+
+        fi
+
+        # ==================================
+        # SUCCESSFUL AUTHENTICATION
+        # ==================================
+
+        log "PASS: Authentication and discovery successful."
+
+        mapfile -t SHARES < <(
+            printf '%s\n' "$DISCOVERY" |
+            awk -F'|' '$1=="Disk" && $2!="" {print $2}'
+        )
+
+        # ==================================
+        # SHARED FOLDER SELECTION
+        # ==================================
+
+        while true; do
+
+            echo
+            echo "=========================================="
+            echo "        AVAILABLE SHARED FOLDERS"
+            echo "=========================================="
+
+            if [ "${#SHARES[@]}" -eq 0 ]; then
+                echo "No disk shares were discovered."
+            else
+                for i in "${!SHARES[@]}"; do
+                    printf "[%d] %s\n" \
+                        "$((i + 1))" "${SHARES[$i]}"
+                done
+            fi
+
+            echo
+            echo "[M] Enter shared folder manually"
+            echo "[S] Skip storage configuration"
+            echo
+
+            read -rp "Select folder: " CHOICE </dev/tty \
+                || return 1
+
+            case "$CHOICE" in
+
+                s|S)
+                    skip_config
+                    return 0
+                    ;;
+
+                m|M)
+                    read -rp "Shared folder name: " \
+                        SELECTED </dev/tty || return 1
+
+                    if [ -z "$SELECTED" ] ||
+                       [[ "$SELECTED" == */* ]]; then
+
+                        echo "Invalid shared folder name."
+                        continue
+                    fi
+                    ;;
+
+                *)
+                    if [[ "$CHOICE" =~ ^[1-9][0-9]*$ ]] &&
+                       [ "${#CHOICE}" -le 5 ] &&
+                       [ "$CHOICE" -le "${#SHARES[@]}" ]; then
+
+                        SELECTED="${SHARES[$((CHOICE - 1))]}"
+
+                    else
+                        echo "Invalid selection."
+                        continue
+                    fi
+                    ;;
+            esac
+
+            NAS_SHARE="$SELECTED"
+
+            echo
+            echo "Storage:    //$NAS_IP/$NAS_SHARE"
+            echo "Mount:      $MOUNT"
+
+            read -rp "Allow write access? [y/N]: " \
+                INPUT </dev/tty || return 1
+
+            case "${INPUT:-N}" in
+                y|Y|yes|YES) ACCESS_MODE=rw ;;
+                *) ACCESS_MODE=ro ;;
+            esac
+
+            ENABLED=yes
+
+            save_config || return 1
+
+            echo
+            echo "===== MOUNTING STORAGE ====="
+
+            if connect_storage; then
+
+                echo
+                echo "PASS: Storage configuration successful."
+
+                resume_recovery
+
+                systemctl start --no-block \
+                    plex-nas.service
+
+            else
+
+                echo
+                echo "WARNING: Initial mount failed."
+                echo "Configuration has been saved."
+                echo "Automatic recovery will retry."
+
+                resume_recovery
+
+            fi
+
+            return 0
+
+        done
+
+    done
+
+    echo
+    echo "=========================================="
+    echo "   THREE AUTHENTICATION ATTEMPTS FAILED"
+    echo "=========================================="
+    echo "Skipping storage configuration."
+    echo "Installation will continue."
+
+    skip_config
+
+    return 0
+}
+
+# ==========================================
+# AUTOMATIC RECOVERY
+# ==========================================
+
+# Runtime state is numeric data only; never source it as shell code.
+STATE_DIR=/run/plex-nas
+STATE_FILE=$STATE_DIR/state
+
+recover() {
+    if ! load_config; then
+        systemctl stop plexmediaserver.service || true
+        return 1
+    fi
+    if [ "$ENABLED" != yes ]; then
+        if systemctl is-active --quiet plexmediaserver.service; then systemctl stop plexmediaserver.service || return 1; fi
+        return 0
+    fi
+    if ! validate_config; then
+        systemctl stop plexmediaserver.service || true
+        return 1
+    fi
+    install -d -m 700 "$STATE_DIR" || return 1
+    local next=0 failures=0 auth=0 phase=unknown outage=0 now delay
+    local return_auth=0
+    if [ -f "$STATE_FILE" ]; then
+        read -r next failures auth phase outage < "$STATE_FILE" || true
+    fi
+    for value in "$next" "$failures" "$auth" "$outage"; do
+        if ! [[ "$value" =~ ^[0-9]{1,12}$ ]]; then
+            next=0 failures=0 auth=0 phase=unknown outage=0
+            break
+        fi
+    done
+    now=$(date +%s)
+    # The timer wakes cheaply every 15s; real probes follow configured intervals.
+    if [ "$now" -lt "$next" ]; then return 0; fi
+    delay=$RETRY_INTERVAL
+    if nc -z -w "$CONNECT_TIMEOUT" "$NAS_IP" 445 >/dev/null 2>&1 &&
+       verify_mount; then
+        if ! systemctl is-active --quiet plexmediaserver.service; then
+            systemctl start plexmediaserver.service || return 1
+        fi
+        if [ "$phase" != healthy ]; then
+            log "Storage healthy; outage duration (observed seconds): $((outage > 0 ? now - outage : 0))"
+        fi
+        phase=healthy failures=0 auth=0 outage=0 delay=$HEALTHY_INTERVAL
+    else
+        [ "$outage" -gt 0 ] || outage=$now
+        failures=$((failures + 1))
+        if [ "$phase" = healthy ] || [ "$phase" = unknown ]; then
+            log "Storage health check failed; starting failure counter."
+        fi
+        phase=degraded
+        # An absent mount is unsafe immediately; a mounted share gets a grace period.
+        if ! mount_safe ||
+           [ "$failures" -ge "$FAILURE_THRESHOLD" ]; then
+            if systemctl is-active --quiet plexmediaserver.service; then
+                log "Stopping Plex after storage failure threshold."
+                systemctl stop plexmediaserver.service || return 1
+            fi
+            if connect_storage && systemctl start plexmediaserver.service; then
+                log "Storage recovered; outage duration (observed seconds): $(($(date +%s) - outage))"
+                phase=healthy failures=0 auth=0 outage=0 delay=$HEALTHY_INTERVAL
+            elif [ "$return_auth" -eq 1 ]; then
+                auth=$((auth + 1))
+                [ "$auth" -le 10 ] || auth=10
+                delay=$((RETRY_INTERVAL * (1 << auth)))
+                [ "$delay" -le "$AUTH_BACKOFF_MAX" ] || delay=$AUTH_BACKOFF_MAX
+                log "Authentication/access failure; retry in $delay seconds."
+            fi
+        fi
+    fi
+    now=$(date +%s)
+    printf '%s %s %s %s %s\n' "$((now + delay))" "$failures" "$auth" "$phase" "$outage" > "$STATE_FILE.tmp" &&
+        mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+# ==========================================
+# MANAGEMENT COMMANDS
+# ==========================================
+
+# Serialize manual mutations and timer work. ExecStartPre check must not acquire
+# this lock, because recovery starts Plex synchronously under the same lease.
+case "${1:-help}" in
+    configure|edit|test|restart|start|stop|recover)
+        exec 9>/run/lock/plex-nas-admin.lock || exit 1
+        if ! flock -n 9; then
+            [ "${1:-}" = recover ] && exit 0
+            echo "Storage management is busy; retry shortly." >&2
+            exit 1
+        fi
+        ;;
+esac
+
+case "${1:-help}" in
+
+    version)
+        echo "$VERSION"
+        ;;
+
+    validate-config)
+        load_config || exit 1
+        if [ "$ENABLED" = yes ]; then validate_config || exit 1; fi
+        ;;
+
+    configure)
+        configure_storage
+        ;;
+
+    edit)
+        "${EDITOR:-nano}" "$CONF"
+        chmod 600 "$CONF"
+
+        echo
+        echo "Settings saved."
+        echo "Apply: sudo plex-nas restart"
+        ;;
+
+    check)
+        load_config &&
+        validate_config &&
+        verify_mount
+        ;;
+
+    test)
+        load_config || exit 1
+        validate_config || exit 1
+
+        WAS_ACTIVE=no
+
+        if systemctl is-active --quiet plex-nas.timer; then
+            WAS_ACTIVE=yes
+        fi
+
+        systemctl stop plex-nas.timer
+        systemctl stop plex-nas.service
+        rm -f /run/plex-nas/state
+
+        connect_storage
+        RESULT=$?
+
+        if [ "$WAS_ACTIVE" = yes ]; then
+            resume_recovery
+        fi
+
+        exit "$RESULT"
+        ;;
+
+    recover)
+        recover
+        ;;
+
+    restart)
+        load_config || exit 1
+        validate_config || exit 1
+
+        pause_recovery || exit 1
+
+        if mountpoint -q "$MOUNT"; then
+            if ! timeout -k 5 30 umount "$MOUNT"; then
+                echo "ERROR: Mount is busy."
+                echo "Recovery remains paused."
+                exit 1
+            fi
+        fi
+
+        resume_recovery
+
+        systemctl start --no-block plex-nas.service
+        ;;
+
+    start)
+        load_config || exit 1
+
+        ENABLED=yes
+
+        validate_config || exit 1
+        save_config || exit 1
+
+        resume_recovery
+
+        systemctl start --no-block plex-nas.service
+        ;;
+
+    stop)
+        systemctl disable --now plex-nas.timer
+        pause_recovery
+
+        load_config || exit 1
+
+        ENABLED=no
+        save_config || exit 1
+
+        echo "Plex and automatic recovery stopped."
+        ;;
+
+    status)
+        clear
+
+        echo "===== NETWORK INTERFACES ====="
+        ip -br addr
+
+        echo
+        echo "===== NETWORK ROUTES ====="
+        ip route
+
+        echo
+        echo "===== PLEX VERSION ====="
+        dpkg-query -W plexmediaserver
+
+        echo
+        echo "===== STORAGE SETTINGS ====="
+
+        if load_config; then
+
+            echo "Enabled:    $ENABLED"
+            echo "Storage IP: $NAS_IP"
+            echo "Username:   $NAS_USER"
+            echo "Share:      $NAS_SHARE"
+            echo "Access:     $ACCESS_MODE"
+            echo "Protocol:   $SMB_VERSION"
+
+            if [ -n "$NAS_IP" ]; then
+
+                echo
+                echo "===== STORAGE ROUTE ====="
+
+                ip route get "$NAS_IP" || true
+
+                echo
+                echo "===== STORAGE CONNECTIVITY ====="
+
+                nc -zv -w 5 "$NAS_IP" 445 || true
+
+                echo
+                echo "===== MOUNT VERIFICATION ====="
+
+                if verify_mount; then
+                    echo "PASS: Storage accessible by Plex."
+                else
+                    echo "Storage not mounted or inaccessible."
+                fi
+
+            else
+
+                echo "Storage has not been configured."
+
+            fi
+
+        fi
+
+        echo
+        echo "===== CIFS MOUNT ====="
+        findmnt -M "$MOUNT" || true
+
+        echo
+        echo "===== RECOVERY STATE ====="
+        if [ -r /run/plex-nas/state ]; then
+            read -r next failures auth phase outage < /run/plex-nas/state
+            echo "State: $phase; consecutive failures: $failures; auth failures: $auth"
+        fi
+        echo "===== BLOCKED PROCESSES ====="
+        ps -eo pid,stat,wchan:32,comm | awk 'NR==1 || $2 ~ /^D/'
+        echo "===== RECOVERY TIMER ====="
+        systemctl list-timers plex-nas.timer --no-pager
+
+        echo
+        echo "===== RECOVERY SERVICE ====="
+        systemctl status plex-nas.service \
+            --no-pager || true
+
+        echo
+        echo "===== PLEX SERVICE ====="
+        systemctl status plexmediaserver.service \
+            --no-pager || true
+
+        echo
+        echo "===== PLEX REPOSITORY ====="
+        apt-cache policy plexmediaserver
+
+        echo
+        echo "===== PLEX WEB PORT ====="
+        ss -lntp | grep ':32400' || true
+
+        echo
+        echo "===== INITIAL SETUP ====="
+        "$0" setup
+        echo
+        echo "===== PLEX WEB URLS ====="
+
+        for ADDRESS in $(hostname -I); do
+            if [[ "$ADDRESS" != *:* ]]; then
+                echo "http://$ADDRESS:32400/web"
+            fi
+        done
+        ;;
+
+    setup)
+        local_identity=$(curl -fsS --max-time 5 http://127.0.0.1:32400/identity 2>/dev/null || true)
+        case "$local_identity" in
+            *'claimed="1"'*) echo "Plex server is claimed." ;;
+            *'claimed="0"'*) echo "Plex server is not yet claimed." ;;
+            *) echo "Plex claim status unavailable (server may be stopped)." ;;
+        esac
+        echo "Disable automatic Remote Access, Relay, GDM and DLNA unless needed."
+        echo "Disable automatic emptying of library trash."
+        ;;
+
+    logs)
+        journalctl -u plex-nas.service \
+            -n 100 --no-pager
+        ;;
+
+    live)
+        journalctl -u plex-nas.service -f
+        ;;
+
+    plexlogs)
+        journalctl -u plexmediaserver.service \
+            -n 100 --no-pager
+        ;;
+
+    help|*)
+        echo "=========================================="
+        echo "       PLEX STORAGE MANAGEMENT"
+        echo "=========================================="
+        echo "plex-nas version    Installed management version"
+        echo "plex-nas setup      Initial claim and security guidance"
+        echo "plex-nas configure  Interactive setup"
+        echo "plex-nas edit       Manual configuration"
+        echo "plex-nas test       Test connection"
+        echo "plex-nas restart    Apply settings and remount"
+        echo "plex-nas status     Complete system status"
+        echo "plex-nas logs       Recovery logs"
+        echo "plex-nas live       Live recovery logs"
+        echo "plex-nas plexlogs   Plex application logs"
+        echo "plex-nas start      Enable recovery"
+        echo "plex-nas stop       Disable recovery"
+        ;;
+esac
+MANAGER
+    cat > "$STAGE/config" <<'CONFIG'
+# Plex NAS configuration, root-only (mode 600). Edit using sudo plex-nas edit.
+ENABLED=no
+NAS_IP=
+NAS_USER=
+NAS_PASSWORD=
+NAS_DOMAIN=
+NAS_SHARE=
+SMB_VERSION=default
+ACCESS_MODE=ro
+CONNECT_TIMEOUT=5
+DISCOVERY_TIMEOUT=20
+MOUNT_TIMEOUT=30
+READ_TIMEOUT=10
+HEALTHY_INTERVAL=60
+RETRY_INTERVAL=15
+FAILURE_THRESHOLD=3
+ECHO_INTERVAL=10
+AUTH_BACKOFF_MAX=900
+CONFIG
+    cat > "$STAGE/service" <<'SERVICE'
+[Unit]
+Description=Plex Storage Mount and Recovery
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/plex-nas recover
+TimeoutStartSec=300
+UMask=0077
+SERVICE
+    cat > "$STAGE/timer" <<'TIMER'
+[Unit]
+Description=Automatic Plex Storage Recovery
+
+[Timer]
+OnBootSec=10s
+OnActiveSec=15s
+OnUnitInactiveSec=15s
+AccuracySec=1s
+Unit=plex-nas.service
+
+[Install]
+WantedBy=timers.target
+TIMER
+    cat > "$STAGE/dropin" <<'PLEX'
+[Unit]
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=+/usr/local/sbin/plex-nas check
+PLEX
+    bash -n "$STAGE/manager"
+}
+
+apply_managed() {
+    # Stop timer before recovery job to prevent a new invocation.
+    local unit
+    for unit in "${UNITS[@]}"; do
+        if systemctl is-active --quiet "$unit"; then systemctl stop "$unit"; fi
+    done
+    if [[ "$MODE" == install ]]; then
+        install_dependencies
+        mkdir -p "$BASE/mnt/Plex"
+        # Only an unmounted local directory may be secured.
+        findmnt -n -M /mnt/Plex >/dev/null 2>&1 && { fail "Mount appeared during install."; return 1; }
+        chown root:root "$BASE/mnt/Plex"
+        chmod 000 "$BASE/mnt/Plex"
+        publish_file "$STAGE/config" "$CONF" 600
+    fi
+    publish_file "$STAGE/manager" "$MANAGER" 755
+    publish_file "$STAGE/service" /etc/systemd/system/plex-nas.service 644
+    publish_file "$STAGE/timer" /etc/systemd/system/plex-nas.timer 644
+    publish_file "$STAGE/dropin" /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf 644
+    systemctl daemon-reload
+    systemctl disable plexmediaserver.service
+    bash "$BASE$MANAGER" validate-config
+    # Ensure systemd can load the new definitions, without starting recovery.
+    systemd-analyze verify "$BASE/etc/systemd/system/plex-nas.service" "$BASE/etc/systemd/system/plex-nas.timer"
+    if [[ "$MODE" == upgrade ]]; then
+        # Maintain existing enablement and running intent. Never alter config bytes.
+        rm -f -- "$BASE/run/plex-nas/state"
+        if [[ "${WAS_ACTIVE[plexmediaserver.service]}" == yes ]]; then
+            if bash "$BASE$MANAGER" check; then
+                systemctl start plexmediaserver.service
+            else
+                echo "Storage is unavailable or unsafe; Plex remains stopped until recovery."
+            fi
+        fi
+        if [[ "${WAS_ACTIVE[plex-nas.timer]}" == yes ]]; then
+            # Asynchronous: recovery cannot acquire the install lease until we release it.
+            systemctl start plex-nas.timer
+        fi
+    fi
+}
+
+main() {
+    while (( $# )); do
+        case "$1" in
+            --install|--upgrade) [[ "$MODE" == auto ]] || { fail "Choose one installation mode."; return 1; }; MODE=${1#--};;
+            --no-configure) CONFIGURE=0;;
+            -h|--help) usage; return 0;;
+            *) usage; return 2;;
+        esac
+        shift
+    done
+    [[ $EUID == 0 ]] || { fail "Run: sudo bash install.sh [--install|--upgrade]"; return 1; }
+    BASE=
+    # Never source external configuration; distribution check only.
+    grep -qx 'ID=debian' /etc/os-release || { fail "Only Debian is supported."; return 1; }
+    exec 9>/run/lock/plex-nas-admin.lock
+    flock -n 9 || { fail "Another installer or recovery operation is active. Retry shortly."; return 1; }
+    if [[ "$MODE" == auto ]]; then
+        if [[ -f "$CONF" && -f "$MANAGER" ]]; then MODE=upgrade
+        elif [[ ! -e "$CONF" && ! -e "$MANAGER" ]]; then
+            if package_installed; then fail "Plex exists without the managed installer. Review it, then explicitly use --install to configure storage."; return 1; fi
+            MODE=install
+        else fail "Incomplete existing managed installation. Review before proceeding."; return 1
+        fi
+    fi
+    if [[ "$MODE" == upgrade ]]; then
+        [[ -f "$CONF" && -f "$MANAGER" ]] || { fail "No existing managed installation; use --install."; return 1; }
+    else
+        [[ ! -e "$CONF" && ! -e "$MANAGER" ]] || { fail "Managed installation already exists; use --upgrade."; return 1; }
+    fi
+    check_prerequisites
+    mkdir -p /root/plex-nas-backups
+    chmod 700 /root/plex-nas-backups
+    trap finish EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    stage_payload
+    if [[ "$MODE" == upgrade ]]; then validate_existing; fi
+    backup_state
+    TRANSACTION=1
+    apply_managed
+    COMMITTED=1
+    flock -u 9
+    exec 9>&-
+    echo "PlexInstaller v$VERSION ($MODE) complete. Backup: $BACKUP"
+    if [[ "$MODE" == install ]]; then
+        if (( CONFIGURE )) && [[ -t 0 && -t 1 ]]; then
+            if ! "$MANAGER" configure; then echo "Storage setup incomplete. Rerun sudo plex-nas configure."; return 1; fi
+        else
+            echo "Storage remains disabled. Run sudo plex-nas configure when ready."
+        fi
+    fi
+    echo "Status: sudo plex-nas status"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
