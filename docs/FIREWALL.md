@@ -2,7 +2,7 @@
 
 ## Optional host firewall
 
-The optional manager is included when you select it at the end of the one-time installation, after Plex and NAS setup. Choose No at the configure-now prompt to leave the firewall disabled until you are ready. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
+The optional manager is included when you select it at the end of the one-time installation, after Plex and NAS setup. Choosing Yes opens the allowlist editor directly; no additional setup prompt is needed. Rules remain unchanged until you review and confirm the apply step. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
 
 ### Add, remove or change allowed IPs
 
@@ -23,7 +23,7 @@ IPv4 and IPv6 are supported. A single IP without a prefix is treated as a single
 
 ### Edit and apply (copy-ready)
 
-If you chose to skip the configure-now prompt, run `sudo plex-firewall configure` to open the file editor and then review/apply. Alternatively, run this every time you want to add, remove or change an allowed IP:
+To finish configuration later or change existing rules, run `sudo plex-firewall configure` to open the file editor and then review/apply. Alternatively, run this every time you want to add, remove or change an allowed IP:
 
 ```bash
 sudo nano /etc/plex-firewall.conf &&
