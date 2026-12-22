@@ -221,33 +221,21 @@ health_managed_file() {
 health_check() {
     HEALTH_MISSING=0 HEALTH_BLOCKED=0
     local pkg path repo expected actual enabled key_dir mount_contents
-    echo "Installation health:"
-    if safe_owned_file "$CONF" && [[ "$(stat -c '%u:%a' "$BASE$CONF")" == '0:600' ]] && grep -Eq '^ENABLED=(yes|no)$' "$BASE$CONF" && grep -q '^NAS_IP=' "$BASE$CONF" && grep -q '^NAS_SHARE=' "$BASE$CONF"; then
-        if bash "$STAGE/manager" validate-config >/dev/null 2>&1; then
-            health_ok "Saved NAS configuration"
-        else
-            health_blocked "Saved NAS configuration is invalid; use Reconfigure or restore a backup"
-        fi
-    else
-        health_blocked "NAS configuration is missing or unsafe; restore it from backup before Repair"
-    fi
-    health_managed_file "$MANAGER" 'PLEX STORAGE MANAGEMENT' "NAS management command"
-    if [[ -f "$BASE$MANAGER" && ! -L "$BASE$MANAGER" && ! -x "$BASE$MANAGER" ]]; then health_missing "NAS command is not executable"; fi
-    health_managed_file /etc/systemd/system/plex-nas.service 'ExecStart=/usr/local/sbin/plex-nas recover' "NAS recovery service"
-    health_managed_file /etc/systemd/system/plex-nas.timer 'Unit=plex-nas.service' "NAS recovery timer"
-    health_managed_file /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf 'ExecStartPre=+/usr/local/sbin/plex-nas check' "Plex NAS startup gate"
-    if package_installed && plex_payload_present; then health_ok "Plex Media Server package and executable"
+    printf '\n%s\n%s\n' 'PLEX & SYSTEM' '--------------------------------------------------'
+    if package_installed && plex_payload_present; then health_ok "Plex Media Server installed"
     else health_missing "Plex Media Server package, executable or vendor service"; fi
+    if systemctl is-active --quiet plexmediaserver.service; then health_ok "Plex service running"
+    else echo "  [INFO] Plex service stopped"; fi
     local -a missing=()
     for pkg in "${REQUIRED_PACKAGES[@]}"; do dependency_healthy "$pkg" || missing+=("$pkg"); done
-    if (( ${#missing[@]} )); then health_missing "Dependencies: ${missing[*]}"; else health_ok "Required Debian dependencies"; fi
+    if (( ${#missing[@]} )); then health_missing "Dependencies: ${missing[*]}"; else health_ok "Debian dependencies installed"; fi
     repo="$BASE/etc/apt/sources.list.d/plex.list"
     if [[ ! -e "$repo" && ! -L "$repo" ]]; then
-        health_missing "Official Plex APT source"
+        health_missing "Plex update repository missing"
     elif ! safe_owned_file /etc/apt/sources.list.d/plex.list || [[ "$(cat "$repo")" != 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' ]]; then
         health_blocked "Plex APT source differs from the managed source"
     else
-        health_ok "Official Plex APT source"
+        health_ok "Plex update repository configured"
     fi
     for path in "$BASE"/etc/apt/sources.list.d/plex*; do
         if [[ ( -e "$path" || -L "$path" ) && "$path" != "$repo" ]]; then health_blocked "Additional Plex APT source; review manually"; fi
@@ -257,13 +245,28 @@ health_check() {
         health_blocked "Unexpected Plex signing key path"
     elif [[ -f "$BASE$path" ]] && command -v gpg >/dev/null; then
         key_dir=$(mktemp -d "$STAGE/key-health.XXXXXXXX")
-        if GNUPGHOME="$key_dir" verify_plex_key "$BASE$path" 2>/dev/null; then health_ok "Plex APT signing key"
+        if GNUPGHOME="$key_dir" verify_plex_key "$BASE$path" 2>/dev/null; then health_ok "Plex repository signing key"
         else health_missing "Plex APT signing key verification failed"; fi
         rm -rf -- "$key_dir"
     else health_missing "Plex signing key or verification tool"; fi
     if [[ -e "$BASE$INSTALL_GUARD" || -L "$BASE$INSTALL_GUARD" || -L "$BASE/etc/systemd/system/plexmediaserver.service" || -e "$BASE/etc/systemd/system/plexmediaserver.service" ]]; then
         health_blocked "Unexpected Plex startup override or interrupted startup guard"
     fi
+    printf '\n%s\n%s\n' 'NAS STORAGE & RECOVERY' '--------------------------------------------------'
+    if safe_owned_file "$CONF" && [[ "$(stat -c '%u:%a' "$BASE$CONF")" == '0:600' ]] && grep -Eq '^ENABLED=(yes|no)$' "$BASE$CONF" && grep -q '^NAS_IP=' "$BASE$CONF" && grep -q '^NAS_SHARE=' "$BASE$CONF"; then
+        if bash "$STAGE/manager" validate-config >/dev/null 2>&1; then
+            health_ok "Saved NAS settings"
+        else
+            health_blocked "Saved NAS configuration is invalid; use Reconfigure or restore a backup"
+        fi
+    else
+        health_blocked "NAS configuration is missing or unsafe; restore it from backup before Repair"
+    fi
+    health_managed_file "$MANAGER" 'PLEX STORAGE MANAGEMENT' "Storage manager"
+    if [[ -f "$BASE$MANAGER" && ! -L "$BASE$MANAGER" && ! -x "$BASE$MANAGER" ]]; then health_missing "NAS command is not executable"; fi
+    health_managed_file /etc/systemd/system/plex-nas.service 'ExecStart=/usr/local/sbin/plex-nas recover' "Recovery service"
+    health_managed_file /etc/systemd/system/plex-nas.timer 'Unit=plex-nas.service' "Recovery timer"
+    health_managed_file /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf 'ExecStartPre=+/usr/local/sbin/plex-nas check' "Plex startup protection"
     if [[ -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ]]; then
         health_blocked "Unexpected mount directory"
     elif awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; then
@@ -271,24 +274,24 @@ health_check() {
     elif findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
         expected=$(awk -F= '$1=="NAS_IP"{ip=substr($0,index($0,"=")+1)} $1=="NAS_SHARE"{share=substr($0,index($0,"=")+1)} END{if(ip!=""&&share!="")print "//"ip"/"share}' "$BASE$CONF" 2>/dev/null || true)
         actual=$(findmnt -n -M /mnt/Plex -t cifs -o SOURCE 2>/dev/null || true)
-        if [[ -n "$expected" && "$actual" == "$expected" ]]; then health_ok "Expected NAS mount is present"
+        if [[ -n "$expected" && "$actual" == "$expected" ]]; then health_ok "NAS share mounted"
         else health_blocked "Unexpected mount at /mnt/Plex"; fi
     elif [[ ! -d "$BASE/mnt/Plex" ]]; then health_missing "NAS mount directory"
     elif ! mount_contents=$(find "$BASE/mnt/Plex" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null); then health_blocked "Cannot inspect the unmounted NAS directory"
     elif [[ -n "$mount_contents" ]]; then health_blocked "Unmounted NAS directory contains local files"
-    else health_ok "NAS mount directory (not mounted)"; fi
+    else health_ok "NAS mount directory is ready (not mounted)"; fi
     if [[ -f "$BASE$CONF" && ! -L "$BASE$CONF" ]]; then
         enabled=$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")
         if [[ "$enabled" == yes ]]; then
-            if systemctl is-active --quiet plex-nas.timer && systemctl is-enabled --quiet plex-nas.timer; then health_ok "NAS recovery enabled and scheduled"
+            if systemctl is-active --quiet plex-nas.timer && systemctl is-enabled --quiet plex-nas.timer; then health_ok "Automatic recovery enabled"
             else health_missing "NAS recovery is enabled in settings but timer is unavailable or inactive"; fi
         elif [[ "$enabled" == no ]]; then
-            echo "  [INFO] NAS setup intentionally disabled; Plex can remain stopped"
+            echo "  [OFF]  NAS setup disabled; Plex remains stopped"
         fi
     fi
-    if (( HEALTH_BLOCKED )); then echo "Health: manual review required; Repair will not overwrite unknown files or lost settings."; return 5; fi
-    if (( HEALTH_MISSING )); then echo "Health: missing or damaged components can be repaired."; return 4; fi
-    echo "Health: installed components present."
+    if (( HEALTH_BLOCKED )); then printf '\nCore status: REVIEW REQUIRED. Unknown files or lost settings will not be overwritten.\n'; return 5; fi
+    if (( HEALTH_MISSING )); then printf '\nCore status: REPAIR AVAILABLE. Some components are missing or damaged.\n'; return 4; fi
+    printf '\nCore status: OK. Installed components are present.\n'
 }
 
 install_dependencies() {
