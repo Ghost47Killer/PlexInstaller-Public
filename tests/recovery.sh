@@ -86,3 +86,87 @@ assert test "$stops" = "$((old_stops + 1))"
 assert test "$running" = 0
 echo "Recovery policy and mount safety tests passed."
 
+
+# Prove cancellation rolls back via the real signal/EXIT handlers, not a mock
+# rollback routine. All mount, service, and config effects use disposable files.
+(
+    source "$tmp/functions"
+    trap 'rm -rf "$tmp/transaction"' EXIT
+    fx="$tmp/transaction"; mkdir -p "$fx"
+    CONF="$fx/config"; MOUNT="$fx/mount"
+    original=$'ENABLED=yes\nNAS_IP=old.example\nNAS_SHARE=media\nNAS_USER=fixture\nNAS_PASSWORD=fixture\nACCESS_MODE=ro'
+    printf '%s\n' "$original" > "$fx/original"
+    reset_fixture() {
+        cp "$fx/original" "$CONF"
+        printf '%s\n' //old.example/media > "$fx/mounted"
+        printf 'yes\n' > "$fx/plexmediaserver.service.active"
+        printf 'yes\n' > "$fx/plex-nas.timer.active"
+        printf 'no\n' > "$fx/plex-nas.service.active"
+        printf 'enabled\n' > "$fx/timer-enabled"
+        : > "$fx/actions"
+    }
+    systemctl() {
+        local action="$1" unit="${*: -1}"
+        case "$action" in
+            is-enabled) cat "$fx/timer-enabled";;
+            is-active) [[ "$(cat "$fx/$unit.active")" == yes ]];;
+            stop) echo no > "$fx/$unit.active"; echo "stop $unit" >> "$fx/actions";;
+            start) echo yes > "$fx/$unit.active"; echo "start $unit" >> "$fx/actions";;
+            enable) echo enabled > "$fx/timer-enabled";;
+            disable) echo disabled > "$fx/timer-enabled";;
+            *) return 1;;
+        esac
+    }
+    mountpoint() { [[ -f "$fx/mounted" ]]; }
+    findmnt() { cat "$fx/mounted"; }
+    timeout() { [[ "$*" == *umount* ]] && rm -f "$fx/mounted"; }
+    pause_recovery() { systemctl stop plex-nas.timer && systemctl stop plex-nas.service && systemctl stop plexmediaserver.service; }
+    verify_mount() { [[ -f "$fx/mounted" && "$(cat "$fx/mounted")" == "$SOURCE" && "$ENABLED" == yes ]]; }
+    connect_storage() { load_config && printf '%s\n' "$SOURCE" > "$fx/mounted"; }
+    verify_original() {
+        cmp "$fx/original" "$CONF"
+        test "$(cat "$fx/mounted")" = //old.example/media
+        test "$(cat "$fx/plexmediaserver.service.active")" = yes
+        test "$(cat "$fx/plex-nas.timer.active")" = yes
+        test "$(cat "$fx/timer-enabled")" = enabled
+        ! compgen -G "$fx/.plex-nas-previous.*" >/dev/null
+    }
+    reset_fixture
+    configure_storage_wizard() { kill -INT "$BASHPID"; return 99; }
+    rc=0; configure_storage || rc=$?
+    test "$rc" = 130
+    verify_original
+    test ! -s "$fx/actions"
+    echo "PASS: Ctrl+C during NAS prompts leaves config, mount and services untouched"
+    for interruption in INT TERM skip error success; do
+        reset_fixture
+        configure_storage_wizard() {
+            CONFIG_CANDIDATE_SOURCE=//new.example/media
+            prepare_nas_change || return 1
+            printf 'ENABLED=yes\nNAS_IP=new.example\nNAS_SHARE=media\nNAS_USER=fixture\nACCESS_MODE=ro\n' > "$CONF"
+            printf '%s\n' //new.example/media > "$fx/mounted"
+            case "$interruption" in
+                INT) kill -INT "$BASHPID";;
+                TERM) kill -TERM "$BASHPID";;
+                skip) skip_config;;
+                error) return 7;;
+                success) CONFIG_COMMITTED=1;;
+            esac
+        }
+        rc=0; configure_storage || rc=$?
+        case "$interruption" in
+            INT) test "$rc" = 130;;
+            TERM) test "$rc" = 143;;
+            skip|success) test "$rc" = 0;;
+            error) test "$rc" = 7;;
+        esac
+        if [[ "$interruption" == success ]]; then
+            grep -qx NAS_IP=new.example "$CONF"
+            test "$(cat "$fx/mounted")" = //new.example/media
+            ! compgen -G "$fx/.plex-nas-previous.*" >/dev/null
+        else
+            verify_original
+        fi
+    done
+    echo "PASS: SIGINT/SIGTERM, skip and failure during NAS application restore prior settings; successful change commits"
+)
