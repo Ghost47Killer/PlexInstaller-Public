@@ -21,6 +21,6 @@ The script installs dependencies, verifies the Plex APT signing key, installs Pl
 
 At the NAS wizard, supply the storage address and credentials or enter **S** to skip. NAS access defaults to read-only. If you skip, Plex remains stopped until the NAS is configured. To configure it later, follow the [NAS setup guide](NAS.md).
 
-**At the end**, after Plex and the NAS wizard finish, the installer asks whether to install the optional firewall manager. If you choose Yes, it then offers to configure the rules immediately. Both prompts default to No. See the [firewall guide](FIREWALL.md).
+**At the end**, after Plex and the NAS wizard finish, the installer asks whether to install the optional firewall manager. The prompt defaults to No. If you choose Yes, it opens the firewall allowlist editor immediately; rules are applied only after you review and confirm them. See the [firewall guide](FIREWALL.md).
 
 [Back to documentation home](../README.md)
