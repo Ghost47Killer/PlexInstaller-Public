@@ -12,7 +12,7 @@ The installer and generated manager parse as Bash. A non-root, disposable Linux 
 - Exactly one expected primary signing key required, rejecting additional or wrong primary keys.
 
 - Online bootstrap checks dependency installation order and rejects each modified download before executing it. Firewall selection and download occur only after successful Plex and NAS setup; choosing No or a failed core installation skips the firewall step.
-- Firewall rendering rejects invalid/unrestricted networks and an uncovered current SSH session; mocked rollback restores the previous table, and confirmed changes are preserved.
+- Firewall rendering validates explicit TCP/UDP port entries, rejects invalid/unrestricted networks and an uncovered current SSH session; mocked rollback restores the previous table, and confirmed changes are preserved.
 
 Run `bash tests/run.sh` from the repository root to reproduce. The fake package manager does not prove the real Plex APT endpoint or installation. The tests do not start actual systemd services, mount CIFS, or establish live playback.
 
@@ -33,6 +33,6 @@ Use a disposable Debian systemd VM and an isolated SMB share (not production).
 
 Managed-file/service rollback is attempted on handled errors and INT/TERM. APT packages are not downgraded, and power loss/SIGKILL requires inspection and recovery from the root-only backup or VM snapshot. The installer reports rollback failures rather than claiming success. The NAS wizard runs after the core setup commits, so cancelled or failed initial NAS configuration leaves the manager installed and can be retried.
 
-Optional firewall acceptance: on a disposable Debian VM with console access, check real nftables syntax, client/SSH access from allowed networks, denied access from other addresses, IPv4/IPv6 DHCP/reboot behavior, timed rollback with no confirmation, successful apply and persistence across reboot, and disable. Existing firewall configurations must remain untouched. The local tests do not exercise real kernel nftables or a live SSH connection. The prompt tests cover firewall selection after successful core setup, skipping after core failure, choosing or skipping the optional firewall, explicit flags, the unattended skip default automatic opening of the interactive allowlist editor without another prompt, and the edit-before-apply sequence.
+Optional firewall acceptance: on a disposable Debian VM with console access, check real nftables syntax, client/SSH access from allowed networks, denied access from other addresses, IPv4/IPv6 DHCP/reboot behavior, timed rollback with no confirmation, successful apply and persistence across reboot, and disable. Existing firewall configurations must remain untouched. The local tests do not exercise real kernel nftables or a live SSH connection. The prompt tests cover firewall selection after successful core setup, skipping after core failure, choosing or skipping the optional firewall, explicit flags, the unattended skip default automatic opening of the interactive allowlist editor without another prompt, and the edit-before-apply sequence. Mocked interface detection tests cover SSH source/port detection, connected CIDRs, separate Plex/SSH approvals, manual IP entry, and safe decline or EOF.
 
 Do not deploy to a production VM until these live tests pass.
