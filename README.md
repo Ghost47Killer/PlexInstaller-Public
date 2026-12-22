@@ -2,7 +2,7 @@
 
 Standalone installer for native Plex Media Server on a Debian VM with SMB/CIFS storage at `/mnt/Plex`. Installs Plex using the official signed APT repository and manages the NAS connection with systemd. No network interfaces, routes, MTU, router or Proxmox firewall settings are changed.
 
-**Version 1.5 candidate** — local regression passed; real Debian/NAS acceptance is pending. See [verification](docs/VERIFICATION.md).
+**Version 1.5 candidate** — initial Debian installation has been reported working; NAS recovery and firewall acceptance are pending. See [verification](docs/VERIFICATION.md).
 
 ## Before installation
 
@@ -17,7 +17,7 @@ sudo -v
 
 The account name should not be `root`. If `sudo -v` fails, grant your administrator account sudo access before continuing. The installer itself needs elevated privileges for APT and systemd, but you do not need a root login or `sudo -i`.
 
-## Install directly from the internet
+## One-time installation
 
 From your normal sudo-enabled user on a disposable Debian VM, copy and run this block. It installs download dependencies first and verifies the exact bootstrap before executing it:
 
@@ -37,42 +37,17 @@ From your normal sudo-enabled user on a disposable Debian VM, copy and run this 
     https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/eb0fffc4835f46e6ac5fe8e1e80f0f80dd05bd9d/install-online.sh \
     -o "$work/install-online.sh"
   printf '%s  %s\n' '10cc74b757867e8ac597658b9f2c201d7924c7bd158d065b13f14a0f1e9ac459' "$work/install-online.sh" | sha256sum -c -
-  sudo bash "$work/install-online.sh" --install --with-firewall
+  sudo bash "$work/install-online.sh" --install
 )
 ```
 
-The online installer downloads and checks the pinned PlexInstaller and optional firewall manager before executing either. The core installer installs Plex dependencies and verifies the vendor APT key. `--with-firewall` installs the optional manager; `--no-firewall` skips it. Without either flag, an interactive installation asks whether to include it (unattended defaults to skip). Add `--no-configure` to configure the NAS later, or use `--upgrade` instead of `--install` for an existing managed installation. At the end of firewall setup, answer Yes to open the allowlist and review/apply rules now, or No to configure later. Rules are activated only after explicit confirmation.
+The script installs dependencies, verifies the Plex APT signing key, installs Plex and creates the NAS manager. It asks whether to include the optional firewall manager and whether to configure it now.
 
-A previous candidate temporarily masked the Plex service. Plex's package installer rejected that full service override. The current script uses a transient systemd condition instead and keeps it until the permanent storage gate is installed. If the prior attempt reported successful rollback, retry using the updated command above; do not manually remove other service overrides.
-
-## Fresh install (no older version required)
-
-From your normal sudo-enabled user on a fresh Debian VM, download and extract the repository or release archive, then run:
+At the NAS wizard, supply the storage address and credentials or enter **S** to skip. NAS access defaults to read-only. If you skip, Plex remains stopped until the NAS is configured. To configure it later, run:
 
 ```bash
-sudo bash install.sh --install
-```
-
-The installer installs missing dependencies, verifies the Plex APT signing key, installs Plex, creates the storage manager and opens the NAS setup wizard. Supply the NAS address, username and password directly in the wizard. Storage defaults to read-only; Plex starts after the configured CIFS share has passed its checks.
-
-For an unattended installation without NAS configuration:
-
-```bash
-sudo bash install.sh --install --no-configure
 sudo plex-nas configure
 ```
-
-The second command is interactive and can be run later. The installer will not take over an existing `/mnt/Plex` mount or fstab entry.
-
-## Upgrade an existing managed installation
-
-```bash
-sudo bash install.sh --upgrade
-```
-
-This path preserves the existing `/etc/plex-nas.conf` byte-for-byte, does not run APT or reopen the NAS wizard, and retains existing Plex data. Without a mode flag the installer detects an existing managed installation and selects upgrade. Schedule a maintenance window: Plex may stop briefly. Existing playback remains stopped if the mount is unsafe or unavailable.
-
-The installer backs up its managed files and prior service state before replacing them. On a handled installation failure it attempts rollback and reports whether restoration succeeded. Backups are root-only in `/root/plex-nas-backups/`. Package-manager changes and sudden power loss are outside automatic rollback; see [verification](docs/VERIFICATION.md).
 
 ## Management
 
@@ -94,11 +69,7 @@ Healthy storage checks default to 60 seconds, retries to 15 seconds, and transie
 
 ## Firewall (optional)
 
-The optional manager is for a dedicated Debian Plex VM without an existing firewall. It does not modify router or hypervisor rules. If you downloaded the source ZIP rather than using the online installer with `--with-firewall`, run:
-
-```bash
-sudo bash firewall.sh setup
-```
+The optional manager is included when you select it during the one-time installation. Choose No at the configure-now prompt to leave the firewall disabled until you are ready. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
 
 ### Add, remove or change allowed IPs
 
