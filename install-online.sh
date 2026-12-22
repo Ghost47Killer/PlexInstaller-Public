@@ -25,12 +25,12 @@ status_line() {
     printf '%s\n' "$2"
 }
 
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/1d894a1db3af7be18571b0c4f0657bd5e089877b/install.sh'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/1890d2a08594a7142130d5bf27211ec70deda3a5/install.sh'
 FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/b7a635bdc742f4fa34f3a5cd4ac4972c78687cfb/firewall.sh'
 FIREWALL_SHA256='bcb2262fcd7a16d5c6ae8ff674b53f12a3b436078126b74e4e5665d984bf2aa1'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='84830c9b292beec8278241e146342dd231071046a6532f2401e49e4672428a18'
+INSTALL_SHA256='469004f6bc3e93ef3e8e290eb0c0b3b3de28fb34d5da946162735ffbd4922be9'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -147,14 +147,14 @@ select_mode() {
         online_interactive || { echo 'Existing installation: choose --upgrade, --reconfigure, --uninstall or --repair explicitly.' >&2; return 1; }
         printf '\n%s\n%s\n' 'MANAGE PLEXINSTALLER' '=================================================='
         if (( health_rc == 0 )); then
-            printf '  %-19s %s\n' '1) Update / Repair' 'Update components; keep settings'
+            printf '  %-19s %s\n' '1) Update / Repair' 'Update Debian, Plex and installer; keep settings'
         elif (( health_rc == 4 )); then
-            printf '  %-19s %s\n' '1) Update / Repair' 'Repair missing components; keep settings'
+            printf '  %-19s %s\n' '1) Update / Repair' 'Repair missing components and update packages'
         else
             printf '  %-19s %s\n' '1) Update / Repair' 'Unavailable until manual review'
         fi
         printf '  %-19s %s\n' '2) Reconfigure' 'Change NAS or firewall settings'
-        printf '  %-19s %s\n' '3) Uninstall' 'Remove Plex; keep local library data'
+        printf '  %-19s %s\n' '3) Uninstall' 'Remove Plex; optionally erase local data'
         printf '  %-19s %s\n\n' '0) Exit' 'Make no changes'
         while read -r -p 'Choose an option [0]: ' answer; do
             case "$answer" in
