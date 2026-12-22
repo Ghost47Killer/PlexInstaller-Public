@@ -116,6 +116,7 @@ grep -Eq "^  1\) Update / Repair[[:space:]]+Update Debian, Plex and installer" "
 grep -Eq "^  3\) Uninstall[[:space:]]+Remove Plex; optionally erase local data" "$work/menu-preview"
 select_mode auto <<< 2; test "$SELECTED_MODE" = --reconfigure
 select_mode auto <<< 3; test "$SELECTED_MODE" = --uninstall
+select_mode auto <<< 4; test "$SELECTED_MODE" = --reset
 installation_health() { return 4; }
 select_mode auto <<< 1; test "$SELECTED_MODE" = --repair
 select_mode --upgrade; test "$SELECTED_MODE" = --repair
@@ -142,6 +143,10 @@ download_and_run --upgrade
 test "$(cat "$RESULT_FILE")" = --upgrade
 test "$(cat "$FIREWALL_RESULT")" = $'setup\n--no-configure'
 show_nas_summary() { echo "NAS settings shown" > "$RESULT_FILE-summary"; }
+rm -f "$FIREWALL_RESULT"
+download_and_run --reset
+test "$(cat "$RESULT_FILE")" = --reset
+test ! -e "$FIREWALL_RESULT"
 download_and_run --reconfigure <<< n
 test "$(cat "$RESULT_FILE-summary")" = "NAS settings shown"
 test "$(cat "$RESULT_FILE")" = $'--reconfigure\n--no-configure'
@@ -197,6 +202,9 @@ test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 2
 run_session_fixture --upgrade $'1\n0'
 test "$(cat "$work/session-operations")" = --upgrade
 ! grep -q 'MANAGE PLEXINSTALLER' "$work/session-menu"
+run_session_fixture auto $'4\n0'
+test "$(cat "$work/session-operations")" = --reset
+test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 2
 run_session_fixture auto $'3\n1'
 test "$(cat "$work/session-operations")" = --uninstall
 test "$(grep -c '^MANAGE PLEXINSTALLER$' "$work/session-menu")" = 1
