@@ -115,7 +115,7 @@ chmod +x "$work/bin/ip"
     # Decline every suggestion on a console: nothing is changed.
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
     cp "$CONF" "$work/before"
-    SSH_CONNECTION= suggest_allowlist <<< $'n\nn\nn\nn'
+    SSH_CONNECTION= suggest_allowlist <<< $'n\nn\nn'
     cmp "$work/before" "$CONF"
     # A preconfigured console-only policy retains the disabled SSH port.
     printf '%s\n' 'SSH_PORT=0' > "$CONF"
@@ -128,6 +128,11 @@ chmod +x "$work/bin/ip"
 
 )
 echo "PASS: shared bulk-default approval, individual fallback, manual IP entry, IPv4 suggestions and EOF"
+confirm_firewall_apply <<< ""
+confirm_firewall_apply <<< y
+if confirm_firewall_apply <<< n; then exit 1; fi
+if confirm_firewall_apply </dev/null; then exit 1; fi
+echo "PASS: Apply defaults Yes only on explicit Enter, No or EOF does not apply"
 # No host changes: mock editor/apply and the installed command.
 interactive_session() { return 0; }
 CMD="$work/manager"
