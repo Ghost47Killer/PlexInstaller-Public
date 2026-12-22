@@ -78,19 +78,24 @@ chmod +x "$work/bin/ip"
 (
     CONF="$work/wizard.conf"
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
-    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\ny\nn\ny\nn\nn\nn\ny\n198.51.100.80\ny\nn\nn' > "$work/wizard-log"
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\ny\nn\ny\nn\ny\n198.51.100.80\ny\nn\nn' > "$work/wizard-log"
     grep -Fxq 'SSH_PORT=2222' "$CONF"
     grep -Fxq 'SSH_ALLOW=198.51.100.25/32' "$CONF"
     grep -Fxq 'PLEX_ALLOW=192.0.2.0/27' "$CONF"
     grep -Fxq 'PLEX_ALLOW=198.51.100.80/32' "$CONF"
     ! grep -q '2001:db8:1::/64' "$CONF"
+    ! grep -q '2001:db8' "$work/wizard-log"
     ! grep -q 'SSH_ALLOW=192.0.2.0/27' "$CONF"
     test "$(grep -c 'Interface ens18: 192.0.2.' "$work/wizard-log")" = 1
     SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' render_rules "$CONF" > "$work/wizard-rules"
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
     cp "$CONF" "$work/before"
-    SSH_CONNECTION= suggest_allowlist <<< $'n\nn\nn\nn\nn'
+    SSH_CONNECTION= suggest_allowlist <<< $'n\nn\nn\nn'
     cmp "$work/before" "$CONF"
+    SSH_CONNECTION= suggest_allowlist <<< $'y\nn\nn\ny'
+    grep -Fxq 'SSH_PORT=0' "$CONF"
+    grep -Fxq 'PLEX_ALLOW=192.0.2.0/27' "$CONF"
+    cp "$work/before" "$CONF"
     if SSH_CONNECTION= suggest_allowlist <<< y; then exit 1; fi
     cmp "$work/before" "$CONF"
 )
@@ -102,19 +107,22 @@ export CONFIGURE_LOG="$work/configure-log"
 printf '%s\n' '#!/bin/bash' 'echo "$*" >> "$CONFIGURE_LOG"' > "$CMD"
 chmod +x "$CMD"
 configure_after_setup </dev/null
-# No second yes/no prompt: the editor is entered without reading any input.
+# No second yes/no prompt: the guided setup is entered without reading a second confirmation.
 test "$(cat "$CONFIGURE_LOG")" = configure
 require_host() { :; }
 safe_config() { :; }
-suggest_allowlist() { :; }
+suggest_allowlist() { echo wizard >> "$CONFIGURE_LOG"; }
+render_rules() { :; }
 nano() { echo editor >> "$CONFIGURE_LOG"; }
 apply_rules() { echo apply >> "$CONFIGURE_LOG"; }
 configure_rules
-test "$(tail -n2 "$CONFIGURE_LOG")" = $'editor\napply'
+test "$(tail -n2 "$CONFIGURE_LOG")" = $'wizard\napply'
+edit_config
+test "$(tail -n1 "$CONFIGURE_LOG")" = editor
 interactive_session() { return 1; }
 configure_after_setup
-test "$(wc -l < "$CONFIGURE_LOG")" = 3
-echo "PASS: automatic interactive configuration, edit-before-apply, and noninteractive skip"
+test "$(wc -l < "$CONFIGURE_LOG")" = 4
+echo "PASS: automatic guided setup, advanced editor only on request, and noninteractive skip"
 # Test the setup entry point itself without touching any host path.
 CONF="$work/setup.conf"
 DIR="$work/setup-dir"
