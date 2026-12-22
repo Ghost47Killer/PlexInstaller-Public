@@ -148,3 +148,27 @@ interactive_session() { return 1; }
 main setup </dev/null
 test ! -s "$CONFIGURE_LOG"
 echo "PASS: actual setup entry point opens configuration once; unattended installation does not open editor"
+
+: > "$CONFIGURE_LOG"
+interactive_session() { return 0; }
+main setup --no-configure
+test ! -s "$CONFIGURE_LOG"
+BACKUP_ROOT="$work/backups"
+UNINSTALL_LOCK="$work/uninstall-lock"
+RULES="$work/setup-rules"
+printf 'table inet plexinstaller { }\n' > "$RULES"
+touch "$work/unrelated" "$work/live-managed"
+nft() {
+    case "$*" in
+        'list table inet plexinstaller') test -f "$work/live-managed";;
+        'delete table inet plexinstaller') rm -f "$work/live-managed";;
+        *) return 1;;
+    esac
+}
+systemctl() { [[ "$*" == 'disable --now plexinstaller-firewall.service' || "$*" == daemon-reload ]]; }
+main uninstall
+test ! -e "$CMD" && test ! -e "$CONF" && test ! -e "$UNIT"
+test ! -e "$RULES" && test ! -e "$work/live-managed"
+test -f "$work/unrelated"
+test -n "$(find "$BACKUP_ROOT" -name setup.conf -print -quit)"
+echo "PASS: silent manager update and scoped firewall uninstall"
