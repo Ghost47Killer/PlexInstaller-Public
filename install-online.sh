@@ -21,9 +21,9 @@ download_dependencies() {
 
 download_verified() {
     local url="$1" expected="$2" destination="$3"
-    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$url" -o "$destination"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 120 "$url" -o "$destination" || return 1
     if ! printf '%s  %s\n' "$expected" "$destination" | sha256sum --check --status; then
-        echo "ERROR: Downloaded file failed SHA-256 verification. Nothing was executed." >&2
+        echo "ERROR: Downloaded file failed SHA-256 verification. This file was not executed." >&2
         return 1
     fi
 }
@@ -34,9 +34,21 @@ download_and_run() (
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     download_verified "$INSTALL_URL" "$INSTALL_SHA256" "$work/install.sh"
-    if (( WITH_FIREWALL )); then download_verified "$FIREWALL_URL" "$FIREWALL_SHA256" "$work/firewall.sh"; fi
-    bash "$work/install.sh" "$@"
-    if (( WITH_FIREWALL )); then bash "$work/firewall.sh" setup; fi
+    bash "$work/install.sh" "$@" || return $?
+    # Firewall is the final, optional step. Never prompt or configure it after a failed core installation.
+    echo
+    echo 'Plex setup complete. Optional firewall setup follows.'
+    select_firewall
+    if (( WITH_FIREWALL )); then
+        if ! download_verified "$FIREWALL_URL" "$FIREWALL_SHA256" "$work/firewall.sh"; then
+            echo 'Plex is installed; optional firewall download failed.' >&2
+            return 1
+        fi
+        if ! bash "$work/firewall.sh" setup; then
+            echo 'Plex is installed; optional firewall setup failed.' >&2
+            return 1
+        fi
+    fi
 )
 
 online_interactive() { [[ -t 0 && -t 1 ]]; }
@@ -77,7 +89,6 @@ main() {
     [[ $EUID == 0 ]] || { echo "Run using sudo." >&2; return 1; }
     grep -qx 'ID=debian' /etc/os-release || { echo "Debian is required." >&2; return 1; }
     download_dependencies
-    select_firewall
     download_and_run "${install_args[@]}"
 }
 
