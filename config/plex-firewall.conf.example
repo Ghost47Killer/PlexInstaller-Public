@@ -9,3 +9,7 @@ SSH_PORT=22
 # SSH_ALLOW=198.51.100.25/32
 # SSH_ALLOW=2001:db8:2::25/128
 # SSH_PORT=0 is console-only; remove SSH_ALLOW entries if used.
+
+# Optional additional ports (one IP/CIDR and one port per line):
+# ALLOW_TCP=192.0.2.10/32 443
+# ALLOW_UDP=192.0.2.10/32 123
