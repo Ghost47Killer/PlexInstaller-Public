@@ -2,12 +2,12 @@
 # Download the audited installer only after preparing TLS/download dependencies.
 set -euo pipefail
 umask 077
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/ec27de840206ee29309f5f4b9eeb7f6e80d979fd/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/259b3c7cf813580ccb217c7942c3c4b7a3675c2d/firewall.sh'
-FIREWALL_SHA256='31d810fd9242487b35cca77b7f24c13520b9e80f02986cc46faee6762306ab19'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/6cd2ce201b1ec784b2604618c6f77a1652199479/install.sh'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/2e8d04a705b4ca2e7a6d06d835e40922757aac48/firewall.sh'
+FIREWALL_SHA256='34adb05dabe8491ede956051f65e8f30304c04a8202323cb8b9a3ef929d48cb4'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='e4941f14d18665455de1b02eb58a0eb7ff6ade803cf5cec6ae65a68d4dc3a8d6'
+INSTALL_SHA256='6c75b9de50b5a0f6f5daa08d833d1486f815d07d9d8e9c7e734f2d665c4c2c93'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -29,7 +29,8 @@ download_verified() {
 }
 
 managed_installation() {
-    [[ -f /etc/plex-nas.conf && ! -L /etc/plex-nas.conf && -f /usr/local/sbin/plex-nas && ! -L /usr/local/sbin/plex-nas ]]
+    # A saved managed config is sufficient to offer Repair if the manager is missing.
+    [[ -f /etc/plex-nas.conf && ! -L /etc/plex-nas.conf ]]
 }
 partial_installation() {
     [[ -e /etc/plex-nas.conf || -L /etc/plex-nas.conf || -e /usr/local/sbin/plex-nas || -L /usr/local/sbin/plex-nas ||
@@ -42,32 +43,93 @@ plex_package_present() {
     case "$status" in ''|not-installed|config-files) return 1;; *) return 0;; esac
 }
 firewall_present() { [[ -f /usr/local/sbin/plex-firewall && -f /etc/systemd/system/plexinstaller-firewall.service ]]; }
+firewall_footprint() {
+    [[ -e /usr/local/sbin/plex-firewall || -L /usr/local/sbin/plex-firewall ||
+       -e /etc/plex-firewall.conf || -L /etc/plex-firewall.conf ||
+       -e /etc/systemd/system/plexinstaller-firewall.service || -L /etc/systemd/system/plexinstaller-firewall.service ||
+       -e /etc/plexinstaller/firewall.nft || -L /etc/plexinstaller/firewall.nft ]]
+}
+firewall_health() {
+    local missing=0 blocked=0 path cmd
+    if ! firewall_footprint; then echo '  [INFO] Optional firewall not installed'; return 0; fi
+    echo 'Firewall health:'
+    path=/etc/plex-firewall.conf
+    if [[ ! -f "$path" || -L "$path" || "$(stat -c '%u:%a' "$path" 2>/dev/null || true)" != 0:600 ]]; then
+        echo '  [REVIEW] Firewall allowlist missing or unsafe; restore manually before repair'; blocked=1
+    else echo '  [OK] Saved firewall allowlist'; fi
+    for path in /usr/local/sbin/plex-firewall /etc/systemd/system/plexinstaller-firewall.service; do
+        if [[ ! -e "$path" && ! -L "$path" ]]; then echo "  [REPAIR] Missing $path"; missing=1
+        elif [[ ! -f "$path" || -L "$path" || "$(stat -c %u "$path")" != 0 || -n "$(find "$path" -maxdepth 0 -perm /022 -print)" ]]; then
+            echo "  [REVIEW] Unexpected $path"; blocked=1
+        elif [[ "$path" == /usr/local/sbin/plex-firewall ]] && ! grep -Fq 'Optional host-only nftables firewall' "$path"; then
+            echo '  [REVIEW] Unrecognized firewall manager'; blocked=1
+        elif [[ "$path" == /etc/systemd/system/plexinstaller-firewall.service ]] && ! grep -Fxq 'ExecStart=/usr/local/sbin/plex-firewall boot' "$path"; then
+            echo '  [REVIEW] Unrecognized firewall service'; blocked=1
+        elif [[ "$path" == /usr/local/sbin/plex-firewall && ! -x "$path" ]]; then
+            echo '  [REPAIR] Firewall manager not executable'; missing=1
+        else echo "  [OK] $path"; fi
+    done
+    for cmd in nft python3 nano ip; do if ! command -v "$cmd" >/dev/null; then echo "  [REPAIR] Firewall dependency $cmd missing"; missing=1; fi; done
+    for cmd in nftables python3 nano iproute2; do
+        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$cmd" 2>/dev/null || true)" != installed ]]; then echo "  [REPAIR] Firewall package $cmd missing"; missing=1; fi
+    done
+    if [[ -e /etc/plexinstaller/firewall.nft || -L /etc/plexinstaller/firewall.nft ]]; then
+        if [[ -f /etc/plexinstaller/firewall.nft && ! -L /etc/plexinstaller/firewall.nft && "$(stat -c %u /etc/plexinstaller/firewall.nft)" == 0 && -z "$(find /etc/plexinstaller/firewall.nft -maxdepth 0 -perm /022 -print)" ]]; then
+            echo '  [OK] Previously confirmed firewall rules exist'
+            if command -v nft >/dev/null && ! nft list table inet plexinstaller >/dev/null 2>&1; then
+                echo '  [INFO] Saved firewall rules are not active; use Reconfigure to review and apply them'
+            fi
+        else echo '  [REVIEW] Unexpected saved firewall rules path'; blocked=1; fi
+    else echo '  [INFO] No confirmed firewall rules; firewall may be intentionally disabled'; fi
+    (( blocked == 0 )) || return 5
+    (( missing == 0 )) || return 4
+    return 0
+}
+installation_health() (
+    local work rc=0 fw_rc=0
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    download_verified "$INSTALL_URL" "$INSTALL_SHA256" "$work/install.sh" || return 5
+    bash "$work/install.sh" --health || rc=$?
+    firewall_health || fw_rc=$?
+    if (( (rc != 0 && rc != 4) || (fw_rc != 0 && fw_rc != 4) )); then return 5; fi
+    if (( rc == 4 || fw_rc == 4 )); then return 4; fi
+    return 0
+)
+
 SELECTED_MODE=
 select_mode() {
-    local requested="$1" answer
+    local requested="$1" answer health_rc=0
     if managed_installation; then
+        installation_health || health_rc=$?
+        if (( health_rc == 5 )); then echo "Some components need manual review. Repair will not overwrite unrecognized files."; fi
         case "$requested" in
-            --upgrade|--reconfigure|--uninstall) SELECTED_MODE="$requested"; return 0;;
+            --repair) (( health_rc != 5 )) || return 1; SELECTED_MODE="$requested"; return 0;;
+            --upgrade) (( health_rc == 0 )) || { echo "Repair or review the installation before Update."; return 1; }; SELECTED_MODE="$requested"; return 0;;
+            --reconfigure|--uninstall) SELECTED_MODE="$requested"; return 0;;
             --install) echo 'PlexInstaller is already installed; rerun without --install for the menu.' >&2; return 1;;
         esac
-        online_interactive || { echo 'Existing installation: choose --upgrade, --reconfigure or --uninstall explicitly.' >&2; return 1; }
+        online_interactive || { echo 'Existing installation: choose --upgrade, --reconfigure, --uninstall or --repair explicitly.' >&2; return 1; }
         echo 'PlexInstaller installation detected.'
         echo '  1) Update installer (keep settings and firewall rules)'
         echo '  2) Reconfigure NAS or firewall'
-        echo '  3) Uninstall (retain library data and NAS media)'
+        echo '  3) Uninstall Plex (keep local library data)'
+        if (( health_rc != 5 )); then echo '  4) Repair missing components (keep settings)'; fi
         echo '  0) Exit'
         while read -r -p 'Select an option [0]: ' answer; do
             case "$answer" in
-                1|u|U) SELECTED_MODE=--upgrade; return 0;;
+                1|u|U) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; else echo "Repair or review the installation before Update."; fi;;
                 2|r|R) SELECTED_MODE=--reconfigure; return 0;;
                 3) SELECTED_MODE=--uninstall; return 0;;
+                4) if (( health_rc != 5 )); then SELECTED_MODE=--repair; return 0; else echo "Repair unavailable until manual review."; fi;;
                 0|'') return 3;;
-                *) echo 'Choose 1, 2, 3 or 0.';;
+                *) echo 'Choose an available option.';;
             esac
         done
         return 3
     fi
     if partial_installation || plex_package_present; then
+        if partial_installation; then installation_health || true; fi
         echo 'Existing unmanaged or incomplete Plex installation detected. Review it manually; no changes made.' >&2
         return 1
     fi
@@ -96,6 +158,14 @@ download_and_run() (
         if ! firewall_present; then return 0; fi
         select_firewall 'Remove the managed firewall too (stops its inbound filtering)? [y/N] '
         firewall_action=(uninstall)
+    elif [[ "$mode" == --repair ]]; then
+        if firewall_footprint && [[ "$FIREWALL_CHOICE" != no ]]; then
+            local fw_rc=0
+            firewall_health || fw_rc=$?
+            if (( fw_rc == 5 )); then echo "Plex repaired; firewall needs manual review. No firewall rules changed." >&2; return 1; fi
+            WITH_FIREWALL=1
+            firewall_action=(setup --no-configure)
+        fi
     elif [[ "$mode" == --upgrade ]] && firewall_present; then
         if [[ "$FIREWALL_CHOICE" != no ]]; then WITH_FIREWALL=1; fi
         firewall_action=(setup --no-configure)
@@ -119,6 +189,7 @@ download_and_run() (
             return 1
         fi
     fi
+    if [[ "$mode" == --repair ]]; then installation_health; fi
 )
 
 online_interactive() { [[ -t 0 && -t 1 ]]; }
@@ -137,14 +208,14 @@ select_firewall() {
 
 main() {
     if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-        echo "Usage: sudo bash install-online.sh [--install | --upgrade | --reconfigure | --uninstall] [--no-configure] [--with-firewall | --no-firewall]"
+        echo "Usage: sudo bash install-online.sh [--install | --upgrade | --reconfigure | --uninstall | --repair] [--no-configure] [--with-firewall | --no-firewall]"
         return 0
     fi
     local arg modes=0 requested=auto rc=0
     local -a install_args=()
     for arg in "$@"; do
         case "$arg" in
-            --install|--upgrade|--reconfigure|--uninstall) modes=$((modes+1)); requested="$arg";;
+            --install|--upgrade|--reconfigure|--uninstall|--repair) modes=$((modes+1)); requested="$arg";;
             --no-configure) install_args+=("$arg");;
             --with-firewall)
                 [[ "$FIREWALL_CHOICE" == ask ]] || { echo "Choose one firewall option." >&2; return 2; }
@@ -158,10 +229,10 @@ main() {
     (( modes <= 1 )) || { echo "Choose one installation mode." >&2; return 2; }
     [[ $EUID == 0 ]] || { echo "Run using sudo." >&2; return 1; }
     grep -qx 'ID=debian' /etc/os-release || { echo "Debian is required." >&2; return 1; }
+    download_dependencies
     select_mode "$requested" || rc=$?
     (( rc != 3 )) || return 0
     (( rc == 0 )) || return "$rc"
-    download_dependencies
     download_and_run "$SELECTED_MODE" "${install_args[@]}"
 }
 
