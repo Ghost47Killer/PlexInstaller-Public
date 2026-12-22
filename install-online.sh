@@ -2,12 +2,35 @@
 # Download the audited installer only after preparing TLS/download dependencies.
 set -euo pipefail
 umask 077
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/1e8b83b64ee5a3907f13c774db052030000fea6e/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/cde6a60851d116e97bb16a09c2ba0d868dd0b3ed/firewall.sh'
-FIREWALL_SHA256='c50603acbb5073299fbf0526bd0a26bf1139aba43c3ced55c07b211841cd02fc'
+
+# Color only human-facing status labels; keep redirected output clean.
+status_label() {
+    local label="$1" color=
+    if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+        case "$label" in
+            OK|PASS|RESTORED|CREATED|ON) color=32;;
+            UPDATED) color=36;;
+            UNCHANGED|INFO|OFF) color=37;;
+            PRESERVED) color=94;;
+            REPAIR) color=33;;
+            REVIEW|FAIL|ERROR) color=31;;
+        esac
+    fi
+    if [[ -n "$color" ]]; then printf '\033[%sm[%s]\033[0m' "$color" "$label"
+    else printf '[%s]' "$label"; fi
+}
+status_line() {
+    printf '  '
+    status_label "$1"
+    printf '%s\n' "$2"
+}
+
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/fe046c9c84181a2b917b6b92e3840cb932eb9ffb/install.sh'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/2a0ce3d8cb92d0b3c3278e11f6c7b60c2fbfc5ce/firewall.sh'
+FIREWALL_SHA256='15da8469318d8bebfa3b0c823fe45858ccb5bb180f6313d5ab3f658e71ab76d1'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='023290ae82cb4c06da566384198debb6eef4d26ea4c43554a6e80e9937bca3ce'
+INSTALL_SHA256='f428a8c56fdfa8a52f45a34d1b468f6ad2b71c0bb6f8c5dfc56b660f0ced0be4'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -52,37 +75,37 @@ firewall_footprint() {
 firewall_health() {
     local missing=0 blocked=0 path cmd label deps_missing=0
     printf '\n%s\n%s\n' 'OPTIONAL FIREWALL' '--------------------------------------------------'
-    if ! firewall_footprint; then echo '  [OFF]  Firewall manager not installed (optional)'; return 0; fi
+    if ! firewall_footprint; then status_line OFF '  Firewall manager not installed (optional)'; return 0; fi
     path=/etc/plex-firewall.conf
     if [[ ! -f "$path" || -L "$path" || "$(stat -c '%u:%a' "$path" 2>/dev/null || true)" != 0:600 ]]; then
-        echo '  [REVIEW] Firewall allowlist missing or unsafe; restore manually before repair'; blocked=1
-    else echo '  [OK] Saved firewall allowlist'; fi
+        status_line REVIEW ' Firewall allowlist missing or unsafe; restore manually before repair'; blocked=1
+    else status_line OK ' Saved firewall allowlist'; fi
     for path in /usr/local/sbin/plex-firewall /etc/systemd/system/plexinstaller-firewall.service; do
         if [[ "$path" == /usr/local/sbin/plex-firewall ]]; then label="Firewall manager"; else label="Firewall service"; fi
-        if [[ ! -e "$path" && ! -L "$path" ]]; then echo "  [REPAIR] $label missing"; missing=1
+        if [[ ! -e "$path" && ! -L "$path" ]]; then status_line REPAIR " $label missing"; missing=1
         elif [[ ! -f "$path" || -L "$path" || "$(stat -c %u "$path")" != 0 || -n "$(find "$path" -maxdepth 0 -perm /022 -print)" ]]; then
-            echo "  [REVIEW] Unexpected $path"; blocked=1
+            status_line REVIEW " Unexpected $path"; blocked=1
         elif [[ "$path" == /usr/local/sbin/plex-firewall ]] && ! grep -Fq 'Optional host-only nftables firewall' "$path"; then
-            echo '  [REVIEW] Unrecognized firewall manager'; blocked=1
+            status_line REVIEW ' Unrecognized firewall manager'; blocked=1
         elif [[ "$path" == /etc/systemd/system/plexinstaller-firewall.service ]] && ! grep -Fxq 'ExecStart=/usr/local/sbin/plex-firewall boot' "$path"; then
-            echo '  [REVIEW] Unrecognized firewall service'; blocked=1
+            status_line REVIEW ' Unrecognized firewall service'; blocked=1
         elif [[ "$path" == /usr/local/sbin/plex-firewall && ! -x "$path" ]]; then
-            echo '  [REPAIR] Firewall manager not executable'; missing=1
-        else echo "  [OK] $label"; fi
+            status_line REPAIR ' Firewall manager not executable'; missing=1
+        else status_line OK " $label"; fi
     done
-    for cmd in nft python3 nano ip; do if ! command -v "$cmd" >/dev/null; then echo "  [REPAIR] Firewall dependency $cmd missing"; deps_missing=1; missing=1; fi; done
+    for cmd in nft python3 nano ip; do if ! command -v "$cmd" >/dev/null; then status_line REPAIR " Firewall dependency $cmd missing"; deps_missing=1; missing=1; fi; done
     for cmd in nftables python3 nano iproute2; do
-        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$cmd" 2>/dev/null || true)" != installed ]]; then echo "  [REPAIR] Firewall package $cmd missing"; deps_missing=1; missing=1; fi
+        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$cmd" 2>/dev/null || true)" != installed ]]; then status_line REPAIR " Firewall package $cmd missing"; deps_missing=1; missing=1; fi
     done
-    if (( deps_missing == 0 )); then echo "  [OK] Firewall dependencies installed"; fi
+    if (( deps_missing == 0 )); then status_line OK " Firewall dependencies installed"; fi
     if [[ -e /etc/plexinstaller/firewall.nft || -L /etc/plexinstaller/firewall.nft ]]; then
         if [[ -f /etc/plexinstaller/firewall.nft && ! -L /etc/plexinstaller/firewall.nft && "$(stat -c %u /etc/plexinstaller/firewall.nft)" == 0 && -z "$(find /etc/plexinstaller/firewall.nft -maxdepth 0 -perm /022 -print)" ]]; then
-            echo '  [OK] Saved firewall rules'
+            status_line OK ' Saved firewall rules'
             if command -v nft >/dev/null && ! nft list table inet plexinstaller >/dev/null 2>&1; then
-                echo '  [OFF]  Firewall rules inactive (choose Reconfigure)'
-            elif command -v nft >/dev/null; then echo '  [OK] Firewall rules active'; fi
-        else echo '  [REVIEW] Unexpected saved firewall rules path'; blocked=1; fi
-    else echo '  [OFF]  No confirmed firewall rules (choose Reconfigure to enable)'; fi
+                status_line OFF '  Firewall rules inactive (choose Reconfigure)'
+            elif command -v nft >/dev/null; then status_line OK ' Firewall rules active'; fi
+        else status_line REVIEW ' Unexpected saved firewall rules path'; blocked=1; fi
+    else status_line OFF '  No confirmed firewall rules (choose Reconfigure to enable)'; fi
     (( blocked == 0 )) || return 5
     (( missing == 0 )) || return 4
     return 0
@@ -97,14 +120,14 @@ installation_health() (
     firewall_health || fw_rc=$?
     printf '\n%s\n%s\n' 'OVERALL STATUS' '--------------------------------------------------'
     if (( (rc != 0 && rc != 4) || (fw_rc != 0 && fw_rc != 4) )); then
-        echo '  [REVIEW] Manual review required. See the issues above.'
+        status_line REVIEW ' Manual review required. See the issues above.'
         return 5
     fi
     if (( rc == 4 || fw_rc == 4 )); then
-        echo '  [REPAIR] Missing components detected. Choose Repair.'
+        status_line REPAIR ' Missing components detected. Choose Repair.'
         return 4
     fi
-    echo '  [OK] Installed components are present.'
+    status_line OK ' Installed components are present.'
     return 0
 )
 
