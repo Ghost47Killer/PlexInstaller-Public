@@ -62,10 +62,9 @@ CMD="$work/manager"
 export CONFIGURE_LOG="$work/configure-log"
 printf '%s\n' '#!/bin/bash' 'echo "$*" >> "$CONFIGURE_LOG"' > "$CMD"
 chmod +x "$CMD"
-offer_configuration <<< n
-test ! -e "$CONFIGURE_LOG"
-offer_configuration <<< y
-grep -Fxq configure "$CONFIGURE_LOG"
+configure_after_setup </dev/null
+# No second yes/no prompt: the editor is entered without reading any input.
+test "$(cat "$CONFIGURE_LOG")" = configure
 require_host() { :; }
 safe_config() { :; }
 nano() { echo editor >> "$CONFIGURE_LOG"; }
@@ -73,6 +72,31 @@ apply_rules() { echo apply >> "$CONFIGURE_LOG"; }
 configure_rules
 test "$(tail -n2 "$CONFIGURE_LOG")" = $'editor\napply'
 interactive_session() { return 1; }
-offer_configuration
+configure_after_setup
 test "$(wc -l < "$CONFIGURE_LOG")" = 3
-echo "PASS: configure-now choice, edit-before-apply, and noninteractive skip"
+echo "PASS: automatic interactive configuration, edit-before-apply, and noninteractive skip"
+# Test the setup entry point itself without touching any host path.
+CONF="$work/setup.conf"
+DIR="$work/setup-dir"
+UNIT="$work/setup.service"
+CMD="$work/setup-manager"
+dependencies() { :; }
+systemctl() { test "$*" = daemon-reload; }
+install() {
+    if [[ "${@: -1}" == "$CMD" ]]; then
+        printf '%s\n' '#!/bin/bash' '# Optional host-only nftables firewall' 'echo "$*" >> "$CONFIGURE_LOG"' > "$CMD"
+        chmod 755 "$CMD"
+    else
+        command install "$@"
+    fi
+}
+interactive_session() { return 0; }
+: > "$CONFIGURE_LOG"
+main setup </dev/null
+test "$(cat "$CONFIGURE_LOG")" = configure
+test -f "$CONF" && test -f "$UNIT"
+interactive_session() { return 1; }
+: > "$CONFIGURE_LOG"
+main setup </dev/null
+test ! -s "$CONFIGURE_LOG"
+echo "PASS: actual setup entry point opens configuration once; unattended installation does not open editor"
