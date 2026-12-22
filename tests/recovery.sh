@@ -15,6 +15,9 @@ source "$tmp/functions"
 eval "$(declare -f verify_mount | sed '1s/verify_mount/real_verify_mount/')"
 trap 'rm -rf "$tmp"' EXIT
 STATE_DIR="$tmp/state"; STATE_FILE="$STATE_DIR/state"
+MOUNT="$tmp/mock-mount"
+# Simulate root ownership of disposable fixture paths.
+stat() { if [[ "$2" == %u ]]; then echo 0; else command stat "$@"; fi; }
 mock_clock=1000; healthy=1; mounted=1; running=1; stops=0; starts=0; connects=0; authfail=0; connection_fails=0; mount_options=ro,nosuid,nodev,noexec; access_mode=ro
 load_config() { ENABLED=yes; NAS_IP=storage; SOURCE=//storage/media; CONNECT_TIMEOUT=5; HEALTHY_INTERVAL=60; RETRY_INTERVAL=15; FAILURE_THRESHOLD=3; AUTH_BACKOFF_MAX=900; ACCESS_MODE="$access_mode"; READ_TIMEOUT=1; }
 validate_config() { return 0; }
@@ -143,10 +146,20 @@ PY
     trap 'rm -rf "$tmp/transaction"' EXIT
     fx="$tmp/transaction"; mkdir -p "$fx"
     CONF="$fx/config"; MOUNT="$fx/mount"
+    STATE_DIR="$fx/state"; STATE_FILE="$STATE_DIR/state"
+    # Test as an unprivileged user, simulate uid 0 but keep actual mode checks.
+    stat() {
+        if [[ "$2" == '%u:%a' ]]; then printf '0:%s\n' "$(command stat -c %a -- "${*: -1}")"; 
+        elif [[ "$2" == '%u' ]]; then echo 0; else command stat "$@"; fi
+    }
+    chown() { return 0; }
+    mkdir -p "$MOUNT"
     original=$'ENABLED=yes\nNAS_IP=old.example\nNAS_SHARE=media\nNAS_USER=fixture\nNAS_PASSWORD=fixture\nACCESS_MODE=ro'
     printf '%s\n' "$original" > "$fx/original"
+    chmod 600 "$fx/original"
     reset_fixture() {
         cp "$fx/original" "$CONF"
+        chmod 600 "$CONF"
         printf '%s\n' //old.example/media > "$fx/mounted"
         printf 'yes\n' > "$fx/plexmediaserver.service.active"
         printf 'yes\n' > "$fx/plex-nas.timer.active"
@@ -161,7 +174,7 @@ PY
             is-active) [[ "$(cat "$fx/$unit.active")" == yes ]];;
             stop) echo no > "$fx/$unit.active"; echo "stop $unit" >> "$fx/actions";;
             start) echo yes > "$fx/$unit.active"; echo "start $unit" >> "$fx/actions";;
-            enable) echo enabled > "$fx/timer-enabled";;
+            enable) echo enabled > "$fx/timer-enabled"; if [[ "$*" == *--now* ]]; then echo yes > "$fx/$unit.active"; fi;;
             disable) echo disabled > "$fx/timer-enabled";;
             *) return 1;;
         esac
@@ -171,14 +184,14 @@ PY
     timeout() { [[ "$*" == *umount* ]] && rm -f "$fx/mounted"; }
     pause_recovery() { systemctl stop plex-nas.timer && systemctl stop plex-nas.service && systemctl stop plexmediaserver.service; }
     verify_mount() { [[ -f "$fx/mounted" && "$(cat "$fx/mounted")" == "$SOURCE" && "$ENABLED" == yes ]]; }
-    connect_storage() { load_config && printf '%s\n' "$SOURCE" > "$fx/mounted"; }
+    connect_storage() { load_config "${1:-$CONF}" && printf '%s\n' "$SOURCE" > "$fx/mounted"; }
     verify_original() {
         cmp "$fx/original" "$CONF"
         test "$(cat "$fx/mounted")" = //old.example/media
         test "$(cat "$fx/plexmediaserver.service.active")" = yes
         test "$(cat "$fx/plex-nas.timer.active")" = yes
         test "$(cat "$fx/timer-enabled")" = enabled
-        ! compgen -G "$fx/.plex-nas-previous.*" >/dev/null
+        test ! -e "$(journal_path)"
     }
     reset_fixture
     configure_storage_wizard() { kill -INT "$BASHPID"; return 99; }
@@ -187,19 +200,21 @@ PY
     verify_original
     test ! -s "$fx/actions"
     echo "PASS: Ctrl+C during NAS prompts leaves config, mount and services untouched"
-    for interruption in INT TERM skip error success; do
+    for interruption in INT TERM skip error crash success; do
         reset_fixture
         configure_storage_wizard() {
             CONFIG_CANDIDATE_SOURCE=//new.example/media
+            NAS_IP=new.example; SOURCE="$CONFIG_CANDIDATE_SOURCE"
             prepare_nas_change || return 1
-            printf 'ENABLED=yes\nNAS_IP=new.example\nNAS_SHARE=media\nNAS_USER=fixture\nACCESS_MODE=ro\n' > "$CONF"
+            cmp "$fx/original" "$CONF"
             printf '%s\n' //new.example/media > "$fx/mounted"
             case "$interruption" in
                 INT) kill -INT "$BASHPID";;
                 TERM) kill -TERM "$BASHPID";;
                 skip) skip_config;;
                 error) return 7;;
-                success) CONFIG_COMMITTED=1;;
+                crash) kill -KILL "$BASHPID" ;;
+                success) publish_config "$(journal_path)/candidate.conf" && clear_journal && CONFIG_COMMITTED=1;;
             esac
         }
         rc=0; configure_storage || rc=$?
@@ -208,14 +223,52 @@ PY
             TERM) test "$rc" = 143;;
             skip|success) test "$rc" = 0;;
             error) test "$rc" = 7;;
+            crash) test "$rc" = 137; cmp "$fx/original" "$CONF"; rollback_nas_change recover;;
         esac
         if [[ "$interruption" == success ]]; then
             grep -qx NAS_IP=new.example "$CONF"
             test "$(cat "$fx/mounted")" = //new.example/media
-            ! compgen -G "$fx/.plex-nas-previous.*" >/dev/null
+            test ! -e "$(journal_path)"
         else
             verify_original
         fi
     done
     echo "PASS: SIGINT/SIGTERM, skip and failure during NAS application restore prior settings; successful change commits"
+)
+
+# Filesystem safety: the real helpers refuse symlinks, populated paths, and
+# configs with insufficient protection. No kernel mount calls.
+(
+    source "$tmp/functions"
+    fx="$tmp/safety"; mkdir -p "$fx/local"
+    CONF="$fx/config"; MOUNT="$fx/mount"
+    printf 'ENABLED=no\n' > "$CONF"
+    stat() {
+        if [[ "$2" == '%u:%a' ]]; then printf '0:%s\n' "$(command stat -c %a -- "${*: -1}")";
+        elif [[ "$2" == '%u' ]]; then echo 0; else command stat "$@"; fi
+    }
+    mountpoint() { return 1; }
+    chmod 600 "$CONF"; load_config
+    chmod 644 "$CONF"; if load_config; then exit 1; fi
+    ln -s "$CONF" "$fx/config-link"; if load_config "$fx/config-link"; then exit 1; fi
+    ln -s "$fx/local" "$MOUNT"; if ensure_mount_target; then exit 1; fi
+    test "$(command stat -c %a "$fx/local")" != 0
+    rm "$MOUNT"; mkdir "$MOUNT"; touch "$MOUNT/local-file"
+    if ensure_mount_target; then exit 1; fi
+    test -f "$MOUNT/local-file"
+    rm "$MOUNT/local-file"; ensure_mount_target
+    test "$(command stat -c %a "$MOUNT")" = 0
+    chmod 700 "$MOUNT"
+    printf 'ENABLED=yes\nNAS_IP=storage.example\nNAS_SHARE=media\nNAS_USER=fixture\nACCESS_MODE=ro\n' > "$CONF"
+    chmod 600 "$CONF"
+    mountpoint() { return 0; }
+    findmnt() { echo //foreign.example/media; }
+    nc() { return 0; }
+    systemctl() { echo "unexpected service operation: $*" >&2; touch "$fx/unexpected"; return 1; }
+    timeout() { echo "unexpected command: $*" >&2; touch "$fx/unexpected"; return 1; }
+    if connect_storage; then exit 1; fi
+    if restart_storage; then exit 1; fi
+    test ! -e "$fx/unexpected"
+    echo "PASS: foreign mounts are not unmounted by recovery or restart"
+    echo "PASS: symlink, local nonempty mountpoint and insecure config refused"
 )
