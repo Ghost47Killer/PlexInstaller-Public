@@ -50,3 +50,20 @@ test "$result" != 0
 test ! -e "$RESULT_FILE"
 test ! -e "$FIREWALL_RESULT"
 echo "PASS: dependency-first bootstrap and optional firewall verified before either executes"
+online_interactive() { return 0; }
+FIREWALL_CHOICE=ask
+select_firewall <<< y
+test "$WITH_FIREWALL" = 1
+select_firewall <<< n
+test "$WITH_FIREWALL" = 0
+FIREWALL_CHOICE=yes
+select_firewall
+test "$WITH_FIREWALL" = 1
+FIREWALL_CHOICE=no
+select_firewall
+test "$WITH_FIREWALL" = 0
+FIREWALL_CHOICE=ask
+online_interactive() { return 1; }
+select_firewall
+test "$WITH_FIREWALL" = 0
+echo "PASS: firewall install choice, explicit flags and unattended default"
