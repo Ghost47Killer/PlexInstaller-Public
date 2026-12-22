@@ -3,9 +3,10 @@
 set -euo pipefail
 umask 077
 INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/c7fe1287e1a289648fbe08b64cbe2af3be4812c9/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/da2de6767bcba356e0bff9f4a1394bee9ddf5ca9/firewall.sh'
-FIREWALL_SHA256='87660bb218cf05d3f3c168328c4c4b3bbd64f22d55f7bd68833b0e0b5f8830d0'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/4dd444a8fe2e371f37e4f8a0f51ce9ecd5a7270a/firewall.sh'
+FIREWALL_SHA256='805ee8539e4c3487ae68dd4ec3b23d9abac1612e89b177c20143663b77ab7332'
 WITH_FIREWALL=0
+FIREWALL_CHOICE=ask
 INSTALL_SHA256='e15708531f0f8caaf17169e7803cfadd63649f7c98f8e2ed0c5f9af379eb841b'
 
 download_dependencies() {
@@ -38,9 +39,23 @@ download_and_run() (
     if (( WITH_FIREWALL )); then bash "$work/firewall.sh" setup; fi
 )
 
+online_interactive() { [[ -t 0 && -t 1 ]]; }
+select_firewall() {
+    local answer
+    case "$FIREWALL_CHOICE" in
+        yes) WITH_FIREWALL=1;;
+        no) WITH_FIREWALL=0;;
+        ask)
+            WITH_FIREWALL=0
+            if online_interactive && read -r -p 'Install the optional Plex firewall manager? [y/N] ' answer &&
+                [[ "$answer" == y || "$answer" == Y ]]; then WITH_FIREWALL=1; fi
+            ;;
+    esac
+}
+
 main() {
     if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-        echo "Usage: sudo bash install-online.sh [--install | --upgrade] [--no-configure] [--with-firewall]"
+        echo "Usage: sudo bash install-online.sh [--install | --upgrade] [--no-configure] [--with-firewall | --no-firewall]"
         return 0
     fi
     local arg modes=0
@@ -49,7 +64,12 @@ main() {
         case "$arg" in
             --install|--upgrade) modes=$((modes+1)); install_args+=("$arg");;
             --no-configure) install_args+=("$arg");;
-            --with-firewall) WITH_FIREWALL=1;;
+            --with-firewall)
+                [[ "$FIREWALL_CHOICE" == ask ]] || { echo "Choose one firewall option." >&2; return 2; }
+                FIREWALL_CHOICE=yes;;
+            --no-firewall)
+                [[ "$FIREWALL_CHOICE" == ask ]] || { echo "Choose one firewall option." >&2; return 2; }
+                FIREWALL_CHOICE=no;;
             *) echo "Invalid argument: $arg" >&2; return 2;;
         esac
     done
@@ -57,6 +77,7 @@ main() {
     [[ $EUID == 0 ]] || { echo "Run using sudo." >&2; return 1; }
     grep -qx 'ID=debian' /etc/os-release || { echo "Debian is required." >&2; return 1; }
     download_dependencies
+    select_firewall
     download_and_run "${install_args[@]}"
 }
 
