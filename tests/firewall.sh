@@ -162,6 +162,54 @@ chmod +x "$work/bin/ss"
 
 )
 echo "PASS: shared bulk-default approval, individual fallback, manual IP entry, IPv4 suggestions and EOF"
+
+# Drive the actual Python allowlist wizard in a PTY. Verify editing a manual
+# address rather than silently accepting the typo or dropping the edit.
+printf '%s\n' 'SSH_PORT=22' > "$work/terminal.conf"
+python3 - "$PWD/firewall.sh" "$work/terminal.conf" <<'PY'
+import errno, os, pty, select, sys, time
+script, config = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["TERM"] = "xterm"
+    os.environ["SSH_CONNECTION"] = "198.51.100.25 50000 192.0.2.12 2222"
+    os.execlp("bash", "bash", "-c", 'source "$1"; CONF="$2"; suggest_allowlist', "fixture", script, config)
+prompts = [(b"Allow all new IPs", b"YeS\n"), (b"Add another allowed IP or CIDR?", b"Y\n"),
+           (b"IP/CIDR: ", b"198.51.100.8X\x080\n"), (b"Add another allowed IP or CIDR?", b"No\n")]
+out = b""
+offset = 0
+step = 0
+end = time.monotonic() + 12
+try:
+    while time.monotonic() < end:
+        if not select.select([fd], [], [], .15)[0]:
+            continue
+        try:
+            data = os.read(fd, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not data:
+            break
+        out += data
+        if step < len(prompts) and prompts[step][0] in out[offset:]:
+            # Wait for the end of the read prompt so Readline is ready.
+            if step != 2 and b"] " not in out[offset:]:
+                continue
+            os.write(fd, prompts[step][1])
+            offset = len(out)
+            step += 1
+finally:
+    os.close(fd)
+    try: os.kill(pid, 15)
+    except ProcessLookupError: pass
+    os.waitpid(pid, 0)
+from pathlib import Path
+assert step == len(prompts) and "ALLOW=198.51.100.80/32" in Path(config).read_text(), repr(out)
+print("PASS: real firewall prompt accepts mixed-case selections and edited IP address")
+PY
+
 confirm_firewall_apply <<< ""
 confirm_firewall_apply <<< y
 if confirm_firewall_apply <<< n; then exit 1; fi
