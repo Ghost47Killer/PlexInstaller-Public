@@ -262,6 +262,9 @@ configure_after_setup </dev/null
 test "$(cat "$CONFIGURE_LOG")" = configure
 require_host() { :; }
 safe_config() { :; }
+stat() { if [[ "$*" == *'%u:%a'* ]]; then printf '0:%s\n' "$(command stat -c %a -- "${@: -1}")"; else command stat "$@"; fi; }
+CONF="$work/test-config"; DIR="$work/guide-dir"; mkdir "$DIR"; touch "$CONF"
+RULES="$DIR/firewall.nft"; UNINSTALL_LOCK="$work/fixture-lock"
 suggest_allowlist() { echo wizard >> "$CONFIGURE_LOG"; printf '%s\n' "$1" > "$work/wizard-mode"; }
 render_rules() { :; }
 nano() { echo editor >> "$CONFIGURE_LOG"; }
@@ -293,16 +296,16 @@ echo "PASS: current access shown before modify; No skips scan and Yes rescans"
     attempts=0
     apply_once() { attempts=$((attempts+1)); if (( attempts == 1 )); then return 4; fi; }
     prepare_allowlist() { :; }
-    apply_with_retry configure <<< ""
+    apply_with_retry direct <<< ""
     test "$attempts" = 2
     attempts=0
     rc=0
-    apply_with_retry configure <<< n || rc=$?
+    apply_with_retry direct <<< n || rc=$?
     test "$rc" = 3
     test "$attempts" = 1
     apply_once() { return 1; }
     rc=0
-    apply_with_retry configure <<< R || rc=$?
+    apply_with_retry direct <<< R || rc=$?
     test "$rc" = 1
 )
 echo "PASS: only successful rollback offers retry or skip; rollback failures stop"
@@ -356,3 +359,206 @@ test ! -e "$RULES" && test ! -e "$work/live-managed"
 test -f "$work/unrelated"
 test -n "$(find "$BACKUP_ROOT" -name setup.conf -print -quit)"
 echo "PASS: silent manager update and scoped firewall uninstall"
+
+# Run the real configure/apply-once entrypoints against a disposable simulated
+# nftables/systemd host. Override only machine discovery, paths, and the wizard
+# input (the real wizard itself and its TTY are exercised above).
+(
+    root="$work/transaction-host"
+    mkdir -p "$root/bin" "$root/etc"
+    export MOCK_HOST="$root"
+    export PATH="$root/bin:$PATH"
+    python3 - "$root" <<'PY'
+import sys
+from pathlib import Path
+r=Path(sys.argv[1])
+s=Path("firewall.sh").read_text()
+for a,b in {
+    "CONF=/etc/plex-firewall.conf": f'CONF="{r}/config"',
+    "CMD=/usr/local/sbin/plex-firewall": f'CMD="{r}/manager"',
+    "DIR=/etc/plexinstaller": f'DIR="{r}/etc"',
+    "UNIT=/etc/systemd/system/$SERVICE": f'UNIT="{r}/unit"',
+    "UNINSTALL_LOCK=/run/lock/plexinstaller-firewall.lock": f'UNINSTALL_LOCK="{r}/change-lock"',
+}.items():
+    assert a in s
+    s=s.replace(a,b,1)
+shim="""
+require_host() { :; }
+safe_config() { [[ -f "$CONF" && ! -L "$CONF" ]]; }
+stat() { if [[ "$*" == *'%u:%a'* ]]; then printf '0:%s\\n' "$(command stat -c %a -- "${@: -1}")"; else command stat "$@"; fi; }
+interactive_session() { return 0; }
+check_other_firewall() { return 0; }
+suggest_allowlist() {
+    printf 'ALLOW=203.0.113.0/24\\nSSH_PORT=22\\n' > "$CONF"
+}
+read() {
+    if [[ "${MOCK_TIMEOUT:-}" == yes && "$*" == *"Type KEEP"* ]]; then return 142; fi
+    builtin read "$@"
+}
+"""
+s=s.replace('if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi',shim+'\nif [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi')
+(r/"manager").write_text(s)
+PY
+    chmod +x "$root/manager"
+    touch "$root/unit"
+    cat > "$root/bin/nft" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+    list)
+        test -f "$MOCK_HOST/live"
+        cat "$MOCK_HOST/live";;
+    --check) test -s "$3";;
+    -f)
+        if [[ "$2" == */restore.nft && -f "$MOCK_HOST/fail-rollback" ]]; then exit 42; fi
+        sed '/^delete table inet plexinstaller$/d' "$2" > "$MOCK_HOST/live.next"
+        if [[ -s "$MOCK_HOST/live.next" ]]; then mv "$MOCK_HOST/live.next" "$MOCK_HOST/live"
+        else rm -f "$MOCK_HOST/live.next" "$MOCK_HOST/live"; fi;;
+    *) exit 1;;
+esac
+MOCK
+    cat > "$root/bin/systemctl" <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+    is-enabled) test -f "$MOCK_HOST/enabled";;
+    is-active) test -f "$MOCK_HOST/active";;
+    enable)
+        touch "$MOCK_HOST/enabled" "$MOCK_HOST/active"
+        if [[ -f "$MOCK_HOST/crash-commit" ]]; then kill -9 "$PPID"; exit 77; fi
+        test ! -f "$MOCK_HOST/fail-enable";;
+    disable) rm -f "$MOCK_HOST/enabled";;
+    stop) if [[ "$2" == plexinstaller-firewall.service ]]; then rm -f "$MOCK_HOST/active" "$MOCK_HOST/live"; fi;;
+    *) exit 1;;
+esac
+MOCK
+    cat > "$root/bin/install" <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${@: -1}" == */firewall.nft.rollback-new && -f "$MOCK_HOST/fail-restore" ]]; then exit 43; fi
+exec /usr/bin/install "$@"
+MOCK
+    printf '#!/bin/bash\nexit 0\n' > "$root/bin/systemd-run"
+    chmod +x "$root/bin/"*
+    # These fixture files model a confirmed running installation.
+    printf 'ALLOW=192.0.2.0/24\nSSH_PORT=22\n' > "$root/original-config"
+    SSH_CONNECTION= bash -c 'source "$1"; render_rules "$2"' fixture "$PWD/firewall.sh" "$root/original-config" > "$root/original-rules"
+    journal="$root/etc/.firewall-transaction"
+    reset_fixture() {
+        cp "$root/original-config" "$root/config"
+        cp "$root/original-rules" "$root/etc/firewall.nft"
+        cp "$root/original-rules" "$root/live"
+        touch "$root/enabled" "$root/active"
+        rm -f "$root/fail-enable" "$root/fail-rollback" "$root/crash-commit" "$root/fail-restore"
+    }
+    unchanged() {
+        cmp "$root/config" "$root/original-config"
+        cmp "$root/etc/firewall.nft" "$root/original-rules"
+        cmp "$root/live" "$root/original-rules"
+        test -f "$root/active" && test -f "$root/enabled"
+    }
+    expect_rc() {
+        local expected=$1 rc=0; shift
+        "$@" > "$root/last-output" 2>&1 || rc=$?
+        if [[ "$rc" != "$expected" ]]; then cat "$root/last-output"; echo "Expected exit $expected, got $rc" >&2; return 1; fi
+    }
+    reset_fixture
+    expect_rc 3 "$root/manager" configure --reviewed <<< n
+    unchanged
+    test ! -e "$journal"
+    expect_rc 3 "$root/manager" configure --reviewed <<< $'y\nWRONG\nn'
+    unchanged
+    test ! -e "$journal"
+    grep -Fq 'Previous firewall settings restored.' "$root/last-output"
+    MOCK_TIMEOUT=yes expect_rc 3 "$root/manager" configure --reviewed <<< $'y\nn'
+    unchanged
+    grep -Fq 'No confirmation received before the timeout.' "$root/last-output"
+    expect_rc 0 "$root/manager" configure --reviewed <<< $'y\nkEeP'
+    grep -Fxq 'ALLOW=203.0.113.0/24' "$root/config"
+    grep -Fq '203.0.113.0/24' "$root/etc/firewall.nft"
+    cmp "$root/etc/firewall.nft" "$root/live"
+    test ! -e "$journal"
+    echo "PASS: real guided transaction keeps saved configuration unchanged on decline/invalid confirmation/timeout; KEEP publishes all three states"
+    reset_fixture
+    touch "$root/fail-enable"
+    expect_rc 1 "$root/manager" configure --reviewed <<< $'y\nKEEP'
+    unchanged
+    test ! -e "$journal"
+    reset_fixture
+    touch "$root/fail-rollback"
+    expect_rc 1 "$root/manager" configure --reviewed <<< $'y\nWRONG\ny'
+    test -f "$journal/previous-live" && test -f "$journal/previous-config" && test -f "$journal/previous-persistent"
+    grep -Fq 'restoration evidence' "$root/last-output"
+    rm "$root/fail-rollback"
+    expect_rc 3 "$root/manager" apply <<< n
+    unchanged
+    test ! -e "$journal"
+    echo "PASS: failed persistence restores saved and live data; failed rollback retains journal and next operation recovers"
+    # Even a failed persistent-file restore must restore the previous live
+    # access and retain evidence for a later recovery.
+    reset_fixture
+    touch "$root/fail-enable" "$root/fail-restore"
+    expect_rc 1 "$root/manager" configure --reviewed <<< $'y\nKEEP'
+    cmp "$root/config" "$root/original-config"
+    cmp "$root/live" "$root/original-rules"
+    test -f "$journal/previous-persistent"
+    rm "$root/fail-restore" "$root/fail-enable"
+    expect_rc 3 "$root/manager" apply <<< n
+    unchanged
+    # The manager may be installed but no prior firewall has been configured.
+    rm "$root/etc/firewall.nft" "$root/live" "$root/enabled" "$root/active"
+    touch "$root/fail-enable"
+    expect_rc 1 "$root/manager" configure --reviewed <<< $'y\nKEEP'
+    test ! -e "$root/etc/firewall.nft" && test ! -e "$root/live"
+    test ! -e "$root/enabled" && test ! -e "$root/active"
+    cmp "$root/config" "$root/original-config"
+    test ! -e "$journal"
+    echo "PASS: rollback of a failed saved-rules restore still restores live access; first activation failure leaves service disabled"
+    reset_fixture
+    touch "$root/crash-commit"
+    expect_rc 137 "$root/manager" configure --reviewed <<< $'y\nKEEP'
+    test -f "$journal/persisting" && test ! -e "$journal/confirmed"
+    rm "$root/crash-commit"
+    # A stale timer from a previous transaction must not roll back this one.
+    bash "$journal/rollback.sh" "$journal" "" stale-timer
+    test ! -e "$journal/rolled-back"
+    grep -Fxq 'ALLOW=203.0.113.0/24' "$root/config"
+    # Model the scheduled timer invoking the actual recovery helper after an abrupt kill.
+    bash "$journal/rollback.sh" "$journal" "" "$(cat "$journal/timer")"
+    unchanged
+    test -f "$journal/rolled-back"
+    expect_rc 3 "$root/manager" apply <<< n
+    test ! -e "$journal"
+    # A deliberately edited advanced configuration is not undone on decline.
+    printf 'ALLOW=203.0.113.0/24\nSSH_PORT=22\n' > "$root/config"
+    cp "$root/config" "$root/advanced-edited"
+    expect_rc 3 "$root/manager" apply <<< $'y\nWRONG\nn'
+    cmp "$root/config" "$root/advanced-edited"
+    cmp "$root/etc/firewall.nft" "$root/original-rules"
+    cmp "$root/live" "$root/original-rules"
+    reset_fixture
+    touch "$root/crash-commit"
+    expect_rc 137 "$root/manager" configure --reviewed <<< $'y\nKEEP'
+    rm "$root/crash-commit" "$root/live"
+    expect_rc 0 "$root/manager" boot
+    unchanged
+    test ! -e "$journal"
+    (
+        exec 7>"$root/change-lock"
+        flock -n 7
+        expect_rc 1 "$root/manager" apply <<< y
+    )
+    unchanged
+    echo "PASS: abrupt commit death recovers by timed helper and on reboot; advanced edits retained and simultaneous changes refused"
+    printf 'SSH_PORT=22\n' > "$root/empty"
+    bash -c 'source "$1"; render_rules "$2" validate' fixture "$PWD/firewall.sh" "$root/empty"
+    printf 'SSH_PORT=32400\n' > "$root/empty"
+    if bash -c 'source "$1"; render_rules "$2" validate' fixture "$PWD/firewall.sh" "$root/empty"; then exit 1; fi
+)
+(
+    CMD="$work/failing-setup-manager"
+    printf '#!/bin/bash\nexit 42\n' > "$CMD"; chmod +x "$CMD"
+    interactive_session() { return 0; }
+    rc=0; configure_after_setup || rc=$?
+    test "$rc" = 42
+)
+echo "PASS: actual setup propagates firewall failure; syntax validator permits an empty configuration but rejects malformed settings"
