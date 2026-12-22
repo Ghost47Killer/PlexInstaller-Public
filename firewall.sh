@@ -220,12 +220,35 @@ if replace_mode:
     allowed = {key: [n for n in nets if n.version != 4] for key, nets in allowed.items()}
     port_index = next((i for i, line in enumerate(lines) if line.split("#",1)[0].partition("=")[0].strip()=="SSH_PORT"), None)
 
-def ask(question, default=False):
-    print(question + (" [Y/n] " if default else " [y/N] "), end="", flush=True)
+def read_response(prompt):
+    if responses.isatty():
+        # Python's program uses stdin for its source; its tty responses are on
+        # fd 3. Bash Readline handles both erase keys and cursor editing.
+        sys.stdout.flush()
+        result = subprocess.run(
+            ["bash", "-c", 'IFS= read -e -r -p "$1" value || exit 1; printf "%s\\n" "$value"', "firewall-prompt", prompt],
+            stdin=responses, stdout=subprocess.PIPE, text=True,
+        )
+        if result.returncode != 0:
+            raise EOFError
+        return result.stdout.rstrip("\n")
+    print(prompt, end="", flush=True)
     answer = responses.readline()
-    if not answer:
+    if answer == "":
         raise EOFError
-    return answer.strip().lower() in ({"", "y", "yes"} if default else {"y", "yes"})
+    return answer.rstrip("\n")
+
+def ask(question, default=False):
+    prompt = question + (" [Y/n] " if default else " [y/N] ")
+    while True:
+        answer = read_response(prompt).strip().casefold()
+        if answer in {"y", "yes"}:
+            return True
+        if answer in {"n", "no"}:
+            return False
+        if answer == "":
+            return default
+        print("Please enter Y or N.")
 
 def covered(key, net):
     # Existing per-service entries are respected; adding a shared entry
@@ -372,10 +395,7 @@ try:
                 for _, net, default in pending:
                     offer(net, default)
         while ask("Add another allowed IP or CIDR?"):
-            print("IP/CIDR: ", end="", flush=True)
-            value = responses.readline()
-            if not value:
-                raise EOFError
+            value = read_response("IP/CIDR: ")
             try:
                 net = ipaddress.ip_network(value.strip(), strict=False)
                 if net.prefixlen == 0:
@@ -472,7 +492,7 @@ show_active_access() {
 }
 confirm_modify_firewall() {
     local answer
-    read -r -p 'Modify existing firewall rules? [Y/n] ' answer || return 1
+    read -e -r -p 'Modify existing firewall rules? [Y/n] ' answer || return 1
     [[ -z "$answer" || "${answer,,}" == y || "${answer,,}" == yes ]]
 }
 
@@ -489,7 +509,7 @@ prepare_allowlist() {
 }
 retry_firewall_choice() {
     local answer
-    while read -r -p 'Retry firewall configuration? [Y/n] ' answer; do
+    while read -e -r -p 'Retry firewall configuration? [Y/n] ' answer; do
         case "${answer,,}" in
             ''|y|yes) return 0;;
             n|no) return 1;;
@@ -634,7 +654,7 @@ boot() {
 }
 confirm_firewall_apply() {
     local answer
-    read -r -p 'Apply these rules with a 120-second rollback timer? [Y/n] ' answer || return 1
+    read -e -r -p 'Apply these rules with a 120-second rollback timer? [Y/n] ' answer || return 1
     [[ -z "$answer" || "${answer,,}" == y || "${answer,,}" == yes ]]
 }
 apply_rules() (
@@ -713,7 +733,7 @@ ROLLBACK
     status_line ON " Rules applied immediately; rollback timer armed (120 seconds)."
     echo "  Test a NEW SSH connection and Plex access now."
     echo "  Do not confirm if either fails. Type KEEP within 90 seconds."
-    read -r -t 90 -p 'Type KEEP to save the rules: ' answer || read_rc=$?
+    read -e -r -t 90 -p 'Type KEEP to save the rules: ' answer || read_rc=$?
     if (( read_rc != 0 )) || [[ "${answer^^}" != KEEP ]]; then
         if (( read_rc > 128 )); then rollback_reason="No confirmation received before the timeout."
         else rollback_reason="No valid confirmation received."; fi
