@@ -7,6 +7,8 @@ VERSION=1.5
 BASE=
 CONF=/etc/plex-nas.conf
 MANAGER=/usr/local/sbin/plex-nas
+INSTALL_GUARD=/run/systemd/system/plexmediaserver.service.d/00-plexinstaller-install-guard.conf
+GUARD_CREATED=0
 MANAGED=(
     /etc/plex-nas.conf
     /usr/local/sbin/plex-nas
@@ -14,6 +16,7 @@ MANAGED=(
     /etc/systemd/system/plex-nas.timer
     /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf
     /etc/systemd/system/plexmediaserver.service
+    "$INSTALL_GUARD"
     /etc/apt/sources.list.d/plex.list
     /etc/apt/keyrings/plexmediaserver.v2.gpg
     /run/plex-nas/state
@@ -158,6 +161,9 @@ check_prerequisites() {
         [[ ! -d "$BASE$path" || -L "$BASE$path" ]] || { fail "Unexpected directory at $path"; return 1; }
     done
     if [[ -L "$BASE$CONF" || -L "$BASE$MANAGER" ]]; then fail "Refusing symlinked manager or configuration."; return 1; fi
+    if [[ -e "$BASE$INSTALL_GUARD" || -L "$BASE$INSTALL_GUARD" ]]; then
+        fail "A previous installation startup guard remains. Review the interrupted installation before retrying."; return 1
+    fi
     if systemctl is-active --quiet plex-nas-mount.service; then fail "Legacy mount service is active; stop and review it before migrating."; return 1; fi
     if [[ "$MODE" == install && ( -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ) ]]; then fail "Unexpected /mnt/Plex path."; return 1; fi
     # A legacy fstab/manual mount is not owned by this installer; don't erase or remount it.
@@ -191,10 +197,25 @@ install_dependencies() {
     publish_file "$STAGE/plex.list" /etc/apt/sources.list.d/plex.list 644
     apt-get update
     if ! package_installed; then
-        # Prevent package post-install from launching an unconfigured server.
-        systemctl mask plexmediaserver.service
+        # Plex's pre-install script rejects /etc/systemd/system/plexmediaserver.service,
+        # including the symlink created by a mask. Use a transient *condition* drop-in
+        # instead: systemd skips activation without reporting a failed start job.
+        # Keep the guard until our permanent storage check has been installed.
+        if [[ -e "$BASE/etc/systemd/system/plexmediaserver.service" || -L "$BASE/etc/systemd/system/plexmediaserver.service" ]]; then
+            fail "Plex does not support a complete service override. Review it before installing."; return 1
+        fi
+        if [[ -e "$BASE$INSTALL_GUARD" || -L "$BASE$INSTALL_GUARD" ]]; then
+            fail "A previous Plex installation startup guard remains."; return 1
+        fi
+        printf '[Unit]\nConditionPathExists=%s/allow-plex-start\n' "$STAGE" > "$STAGE/install-guard"
+        publish_file "$STAGE/install-guard" "$INSTALL_GUARD" 644
+        GUARD_CREATED=1
+        systemctl daemon-reload
         apt-get install -y plexmediaserver
-        systemctl unmask plexmediaserver.service
+        if systemctl is-active --quiet plexmediaserver.service; then
+            systemctl stop plexmediaserver.service
+            fail "Plex started despite its installation guard; installation stopped."; return 1
+        fi
     fi
     package_installed || { fail "Plex package installation did not complete."; return 1; }
     id plex >/dev/null
@@ -1353,6 +1374,13 @@ apply_managed() {
     bash "$BASE$MANAGER" validate-config
     # Ensure systemd can load the new definitions, without starting recovery.
     systemd-analyze verify "$BASE/etc/systemd/system/plex-nas.service" "$BASE/etc/systemd/system/plex-nas.timer"
+    if (( GUARD_CREATED )); then
+        # The permanent ExecStartPre gate and disabled NAS configuration are now
+        # present. Remove only the transient drop-in created by this transaction.
+        rm -f -- "$BASE$INSTALL_GUARD"
+        systemctl daemon-reload
+        GUARD_CREATED=0
+    fi
     if [[ "$MODE" == upgrade ]]; then
         # Maintain existing enablement and running intent. Never alter config bytes.
         rm -f -- "$BASE/run/plex-nas/state"
