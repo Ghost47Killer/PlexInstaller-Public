@@ -33,6 +33,13 @@ systemctl() {
 }
 connect_storage() { connects=$((connects+1)); if (( authfail )); then return_auth=1; return 1; fi; (( healthy && ! connection_fails )) || return 1; mounted=1; mount_options="$access_mode,nosuid,nodev,noexec"; }
 assert() { if ! "$@"; then echo "FAIL: $*"; exit 1; fi; }
+retry_or_skip_nas <<< R
+retry_or_skip_nas <<< retry
+retry_or_skip_nas <<< $'invalid\nR'
+if retry_or_skip_nas <<< S; then exit 1; fi
+if retry_or_skip_nas <<< skip; then exit 1; fi
+if retry_or_skip_nas </dev/null; then exit 1; fi
+echo "PASS: NAS failure Retry/Skip choice"
 recover
 read -r next failures auth phase outage < "$STATE_FILE"
 assert test "$next" = 1060
