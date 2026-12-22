@@ -23,9 +23,9 @@ Run this command from a normal sudo-enabled user (not a root login) on a disposa
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/e581dec14e6fd6a58cb68d92396b1d48f42809bd/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/495ede00629b2384bbb66723f5426f805d5f5568/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' 'a8296b690b2e5845140e2470ee8b1e41a347d5e19da88bfe3c433e8f1705ead3' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' '2707b5ee5c2c852c571b38fd48c4a74b516e91e56771e2a01a9b73b9ec4df622' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
