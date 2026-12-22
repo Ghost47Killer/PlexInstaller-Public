@@ -9,7 +9,7 @@ if [[ "${1:-}" != worker ]]; then
     trap 'rm -rf "$root"' EXIT
     bash "$script" --help | grep -q -- --upgrade
     bash -n "$script"
-    for scenario in fresh upgrade rollback fresh-rollback package-failure; do
+    for scenario in fresh upgrade rollback fresh-rollback package-failure uninstall uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
@@ -44,6 +44,36 @@ if [[ "${1:-}" != worker ]]; then
                 grep -qx 'enabled=enabled' "$fixture/state/plex-nas.timer"
                 test ! -e "$fixture/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf"
                 ;;
+            uninstall)
+                test "$rc" = 0
+                test ! -e "$fixture/package-installed"
+                test ! -e "$fixture/etc/plex-nas.conf"
+                test ! -e "$fixture/usr/local/sbin/plex-nas"
+                test ! -e "$fixture/etc/systemd/system/plex-nas.timer"
+                test ! -e "$fixture/mounted"
+                test -f "$fixture/var/lib/plexmediaserver/library"
+                test -f "$fixture/media-sentinel"
+                test -f "$fixture/apt-removed"
+                test -n "$(find "$fixture/root/plex-nas-backups" -name plex-nas.conf -print -quit)"
+                ;;
+            uninstall-busy|uninstall-foreign|uninstall-dependency)
+                test "$rc" != 0
+                test -e "$fixture/package-installed"
+                test -f "$fixture/etc/plex-nas.conf"
+                test -f "$fixture/usr/local/sbin/plex-nas"
+                test -f "$fixture/mounted"
+                test ! -e "$fixture/apt-removed"
+                test -f "$fixture/var/lib/plexmediaserver/library"
+                grep -qx 'active=1' "$fixture/state/plexmediaserver.service"
+                ;;
+            uninstall-apt-failure)
+                test "$rc" != 0
+                test -e "$fixture/package-installed"
+                test -f "$fixture/etc/plex-nas.conf"
+                test -f "$fixture/usr/local/sbin/plex-nas"
+                test -f "$fixture/var/lib/plexmediaserver/library"
+                grep -qx 'active=0' "$fixture/state/plexmediaserver.service"
+                ;;
             fresh-rollback|package-failure)
                 test "$rc" != 0
                 test ! -e "$fixture/usr/local/sbin/plex-nas"
@@ -77,6 +107,7 @@ case "$scenario" in
         write_state plex-nas.timer 1 enabled
         write_state plexmediaserver.service 1 disabled
         ;;
+    uninstall*) MODE=uninstall;;
     *) MODE=install;;
 esac
 # All externally consequential commands are mocked; files are rooted at BASE.
@@ -103,7 +134,15 @@ systemctl() {
 package_installed() { [[ -f "$BASE/package-installed" ]]; }
 apt-get() {
     touch "$BASE/apt-called"
-    if [[ "$*" == 'install -y plexmediaserver' ]]; then
+    if [[ "$*" == '-s -o APT::Get::AutomaticRemove=false remove plexmediaserver' ]]; then
+        printf 'Remv plexmediaserver [1.0]\n'
+        if [[ "$scenario" == uninstall-dependency ]]; then printf 'Remv unrelated-package [1.0]\n'; fi
+        return 0
+    elif [[ "$*" == '-y -o APT::Get::AutomaticRemove=false remove plexmediaserver' ]]; then
+        if [[ "$scenario" == uninstall-apt-failure ]]; then return 100; fi
+        touch "$BASE/apt-removed"
+        rm -f "$BASE/package-installed"
+    elif [[ "$*" == 'install -y plexmediaserver' ]]; then
         # Reproduce the real vendor pre-install validation: a complete override
         # or mask at /etc/systemd/system/plexmediaserver.service is rejected.
         [[ ! -e "$BASE/etc/systemd/system/plexmediaserver.service" && ! -L "$BASE/etc/systemd/system/plexmediaserver.service" ]] || return 100
@@ -128,7 +167,22 @@ gpg() {
 }
 id() { [[ "$1" == plex ]]; }
 chown() { [[ "${*: -1}" == "$BASE"/* ]]; }
-findmnt() { return 1; }
+findmnt() {
+    [[ -f "$BASE/mounted" ]] || return 1
+    if [[ "$*" == *'-o SOURCE'* ]]; then cat "$BASE/mounted"; fi
+    return 0
+}
+timeout() {
+    [[ "$*" == '-k 5 30 umount /mnt/Plex' ]] || return 1
+    [[ "$scenario" != uninstall-busy ]] || return 1
+    rm -f "$BASE/mounted"
+}
+stat() {
+    if [[ "$*" == "-c %u $BASE"* ]]; then echo 0
+    elif [[ "$*" == "-c %u:%a $BASE$CONF" ]]; then echo 0:600
+    else command stat "$@"
+    fi
+}
 systemd-analyze() { case "$scenario" in *rollback) return 23;; *) return 0;; esac; }
 bash() {
     # Parse actual manager syntax, but never execute the as-root manager.
@@ -138,7 +192,26 @@ bash() {
 }
 trap finish EXIT
 stage_payload
-backup_state
-TRANSACTION=1
-apply_managed
-COMMITTED=1
+if [[ "$scenario" == uninstall* ]]; then
+    mkdir -p "$BASE/etc/systemd/system/plexmediaserver.service.d" "$BASE/var/lib/plexmediaserver" "$BASE/etc/apt/sources.list.d" "$BASE/etc/apt/keyrings"
+    install -m 600 "$STAGE/config" "$BASE$CONF"
+    printf 'NAS_IP=fixture.invalid\nNAS_SHARE=media\n' >> "$BASE$CONF"
+    install -m 755 "$STAGE/manager" "$BASE$MANAGER"
+    install -m 644 "$STAGE/service" "$BASE/etc/systemd/system/plex-nas.service"
+    install -m 644 "$STAGE/timer" "$BASE/etc/systemd/system/plex-nas.timer"
+    install -m 644 "$STAGE/dropin" "$BASE/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf"
+    : > "$BASE/etc/fstab"
+    : > "$BASE/etc/apt/sources.list"
+    touch "$BASE/package-installed" "$BASE/var/lib/plexmediaserver/library" "$BASE/media-sentinel"
+    printf '%s\n' '//fixture.invalid/media' > "$BASE/mounted"
+    if [[ "$scenario" == uninstall-foreign ]]; then printf '%s\n' '//unrelated/share' > "$BASE/mounted"; fi
+    write_state plex-nas.timer 1 enabled
+    write_state plexmediaserver.service 1 disabled
+    verify_managed_ownership
+    uninstall_managed
+else
+    backup_state
+    TRANSACTION=1
+    apply_managed
+    COMMITTED=1
+fi
