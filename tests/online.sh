@@ -101,7 +101,10 @@ managed_installation() { return 0; }
 partial_installation() { return 1; }
 plex_package_present() { return 1; }
 online_interactive() { return 0; }
-select_mode auto <<< 1; test "$SELECTED_MODE" = --upgrade
+select_mode auto <<< 1 > "$work/menu-preview"; test "$SELECTED_MODE" = --upgrade
+grep -Fxq "MANAGE PLEXINSTALLER" "$work/menu-preview"
+grep -Eq "^  1\) Update[[:space:]]+Keep settings" "$work/menu-preview"
+grep -Eq "^  3\) Uninstall[[:space:]]+Remove Plex; keep local library data" "$work/menu-preview"
 select_mode auto <<< 2; test "$SELECTED_MODE" = --reconfigure
 select_mode auto <<< 3; test "$SELECTED_MODE" = --uninstall
 select_mode auto <<< 4; test "$SELECTED_MODE" = --repair
