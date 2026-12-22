@@ -77,17 +77,16 @@ PY
 
     (
         source "$script"
-        confirm_plex_data_reset <<< $'Y\ndelete'
-        confirm_plex_data_reset <<< $'y\nDELETE'
-        confirm_plex_data_reset <<< $'y\nwrong\ndeLeTe'
+        confirm_plex_data_reset <<< Y
+        confirm_plex_data_reset reset <<< yes
+        confirm_plex_data_reset reset <<< $'wrong\ny'
         if confirm_plex_data_reset <<< ""; then exit 1; fi
         if confirm_plex_data_reset <<< N; then exit 1; fi
-        if confirm_plex_data_reset <<< $'y\ncancel'; then exit 1; fi
-        if confirm_plex_data_reset <<< $'y\n'; then exit 1; fi
+        if confirm_plex_data_reset </dev/null; then exit 1; fi
     )
-    echo "PASS: local Plex data deletion requires explicit second confirmation; default keeps data"
+    echo "PASS: single explicit Yes confirms local Plex reset; default and EOF keep data"
 
-    for scenario in fresh upgrade upgrade-removals upgrade-removals-unattended upgrade-protect-plex upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
+    for scenario in fresh upgrade upgrade-removals upgrade-removals-unattended upgrade-protect-plex upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure reset reset-cancel reset-symlink uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
@@ -171,6 +170,20 @@ PY
                 test ! -e "$fixture/apt-called"
                 test -f "$fixture/var/lib/plexmediaserver/library"
                 ;;
+            reset|reset-cancel|reset-symlink)
+                if [[ "$scenario" == reset-symlink ]]; then test "$rc" != 0; else test "$rc" = 0; fi
+                test -f "$fixture/package-installed"
+                test -f "$fixture/usr/local/sbin/plex-nas"
+                cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
+                test -f "$fixture/mounted"
+                test -f "$fixture/media-sentinel"
+                test -f "$fixture/firewall-sentinel"
+                test ! -e "$fixture/apt-called"
+                grep -qx 'active=1' "$fixture/state/plexmediaserver.service"
+                grep -qx 'active=1' "$fixture/state/plex-nas.timer"
+                if [[ "$scenario" == reset ]]; then test ! -e "$fixture/var/lib/plexmediaserver/Library/Application Support/Plex Media Server"
+                else test -f "$fixture/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Preferences.xml"; fi
+                ;;
             uninstall|uninstall-reset)
                 test "$rc" = 0
                 test ! -e "$fixture/package-installed"
@@ -245,6 +258,7 @@ case "$scenario" in
         write_state plexmediaserver.service 1 disabled
         ;;
     uninstall*) MODE=uninstall;;
+    reset*) MODE=reset;;
     repair*) MODE=repair;;
     health-good) MODE=health;;
     *) MODE=install;;
@@ -375,10 +389,18 @@ bash() {
 }
 trap finish EXIT
 stage_payload
-if [[ "$scenario" == uninstall* ]]; then
+if [[ "$scenario" == uninstall* || "$scenario" == reset* ]]; then
     mkdir -p "$BASE/etc/systemd/system/plexmediaserver.service.d" "$BASE/var/lib/plexmediaserver" "$BASE/etc/apt/sources.list.d" "$BASE/etc/apt/keyrings"
     install -m 600 "$STAGE/config" "$BASE$CONF"
     printf 'NAS_IP=fixture.invalid\nNAS_SHARE=media\n' >> "$BASE$CONF"
+    if [[ "$scenario" == reset* ]]; then
+        sed -i 's/^ENABLED=no/ENABLED=yes/' "$BASE$CONF"
+        printf 'NAS_USER=fixture\n' >> "$BASE$CONF"
+        cp "$BASE$CONF" "$BASE/original-config"
+        mkdir -p "$BASE/usr/lib/plexmediaserver" "$BASE/usr/lib/systemd/system"
+        touch "$BASE/usr/lib/plexmediaserver/Plex Media Server" "$BASE/usr/lib/systemd/system/plexmediaserver.service" "$BASE/firewall-sentinel"
+        chmod 755 "$BASE/usr/lib/plexmediaserver/Plex Media Server"
+    fi
     install -m 755 "$STAGE/manager" "$BASE$MANAGER"
     install -m 644 "$STAGE/service" "$BASE/etc/systemd/system/plex-nas.service"
     install -m 644 "$STAGE/timer" "$BASE/etc/systemd/system/plex-nas.timer"
@@ -389,7 +411,7 @@ if [[ "$scenario" == uninstall* ]]; then
     mkdir -p "$BASE$PLEX_DATA_PATH"
     touch "$BASE$PLEX_DATA_PATH/Preferences.xml"
     if [[ "$scenario" == uninstall-reset* ]]; then REMOVE_PLEX_DATA=1; fi
-    if [[ "$scenario" == uninstall-reset-symlink ]]; then
+    if [[ "$scenario" == uninstall-reset-symlink || "$scenario" == reset-symlink ]]; then
         mv "$BASE$PLEX_DATA_PATH" "$BASE/mock-nas"
         ln -s "$BASE/mock-nas" "$BASE$PLEX_DATA_PATH"
     fi
@@ -404,9 +426,18 @@ if [[ "$scenario" == uninstall* ]]; then
     if [[ "$scenario" == uninstall-foreign ]]; then printf '%s\n' '//unrelated/share' > "$BASE/mounted"; fi
     write_state plex-nas.timer 1 enabled
     write_state plexmediaserver.service 1 disabled
-    verify_managed_ownership
-    confirm_uninstall <<< uninstall
-    uninstall_managed
+    if [[ "$scenario" == reset* ]]; then
+        if [[ "$scenario" == reset-cancel ]]; then
+            if confirm_plex_data_reset reset <<< N; then exit 1; fi
+        else
+            confirm_plex_data_reset reset <<< Y
+            reset_managed_plex
+        fi
+    else
+        verify_managed_ownership
+        confirm_uninstall <<< uninstall
+        uninstall_managed
+    fi
 elif [[ "$scenario" == repair* || "$scenario" == health-good ]]; then
     mkdir -p "$BASE/etc/systemd/system/plexmediaserver.service.d" "$BASE/etc/apt/sources.list.d" "$BASE/etc/apt/keyrings" "$BASE/var/lib/plexmediaserver"
     install -m 600 "$STAGE/config" "$BASE$CONF"
