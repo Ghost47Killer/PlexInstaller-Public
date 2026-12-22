@@ -2,12 +2,12 @@
 # Download the audited installer only after preparing TLS/download dependencies.
 set -euo pipefail
 umask 077
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/fae90e6a538cdc071df800849b0740445b5c3497/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/62e70e9ba2ddbb1f55ab720fbbeb604020ea8b84/firewall.sh'
-FIREWALL_SHA256='e256cee0e7bb242216965c1580d3e80c49853347306b134cabbd1b3bdc5a52d7'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/1e8b83b64ee5a3907f13c774db052030000fea6e/install.sh'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/d492522adcb1ff8093139023deaac389d4ed33bc/firewall.sh'
+FIREWALL_SHA256='b1004aa0902d6ddeb1b32ecdc40f8f55bce4c0d5cc40032adc4bf95f0086feee'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='33a87b2e4c14153e80f4328be27d27fd5598b515efe68d4f395dcca4ba247b52'
+INSTALL_SHA256='023290ae82cb4c06da566384198debb6eef4d26ea4c43554a6e80e9937bca3ce'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -116,31 +116,27 @@ select_mode() {
         if (( health_rc == 5 )); then echo "Some components need manual review. Repair will not overwrite unrecognized files."; fi
         case "$requested" in
             --repair) (( health_rc != 5 )) || return 1; SELECTED_MODE="$requested"; return 0;;
-            --upgrade) (( health_rc == 0 )) || { echo "Repair or review the installation before Update."; return 1; }; SELECTED_MODE="$requested"; return 0;;
+            --upgrade) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; else echo "Manual review required before Update / Repair."; return 1; fi; return 0;;
             --reconfigure|--uninstall) SELECTED_MODE="$requested"; return 0;;
             --install) echo 'PlexInstaller is already installed; rerun without --install for the menu.' >&2; return 1;;
         esac
         online_interactive || { echo 'Existing installation: choose --upgrade, --reconfigure, --uninstall or --repair explicitly.' >&2; return 1; }
         printf '\n%s\n%s\n' 'MANAGE PLEXINSTALLER' '=================================================='
         if (( health_rc == 0 )); then
-            printf '  %-17s %s\n' '1) Update' 'Keep settings and firewall rules'
+            printf '  %-19s %s\n' '1) Update / Repair' 'Update components; keep settings'
+        elif (( health_rc == 4 )); then
+            printf '  %-19s %s\n' '1) Update / Repair' 'Repair missing components; keep settings'
         else
-            printf '  %-17s %s\n' '1) Update' 'Unavailable until installation is healthy'
+            printf '  %-19s %s\n' '1) Update / Repair' 'Unavailable until manual review'
         fi
-        printf '  %-17s %s\n' '2) Reconfigure' 'Change NAS or firewall settings'
-        printf '  %-17s %s\n' '3) Uninstall' 'Remove Plex; keep local library data'
-        if (( health_rc != 5 )); then
-            printf '  %-17s %s\n' '4) Repair' 'Restore missing components; keep settings'
-        else
-            printf '  %-17s %s\n' '4) Repair' 'Unavailable until manual review'
-        fi
-        printf '  %-17s %s\n\n' '0) Exit' 'Make no changes'
+        printf '  %-19s %s\n' '2) Reconfigure' 'Change NAS or firewall settings'
+        printf '  %-19s %s\n' '3) Uninstall' 'Remove Plex; keep local library data'
+        printf '  %-19s %s\n\n' '0) Exit' 'Make no changes'
         while read -r -p 'Choose an option [0]: ' answer; do
             case "$answer" in
-                1|u|U) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; else echo "Repair or review the installation before Update."; fi;;
+                1|u|U) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; return 0; else echo "Manual review required before Update / Repair."; fi;;
                 2|r|R) SELECTED_MODE=--reconfigure; return 0;;
                 3) SELECTED_MODE=--uninstall; return 0;;
-                4) if (( health_rc != 5 )); then SELECTED_MODE=--repair; return 0; else echo "Repair unavailable until manual review."; fi;;
                 0|'') return 3;;
                 *) echo 'Choose an available option.';;
             esac
@@ -208,7 +204,7 @@ download_and_run() (
             return 1
         fi
     fi
-    if [[ "$mode" == --repair ]]; then installation_health; fi
+    if [[ "$mode" == --repair || "$mode" == --upgrade ]]; then installation_health; fi
 )
 
 online_interactive() { [[ -t 0 && -t 1 ]]; }
