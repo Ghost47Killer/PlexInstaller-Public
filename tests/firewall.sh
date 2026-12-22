@@ -87,12 +87,21 @@ cat <<'JSON'
 JSON
 MOCK
 chmod +x "$work/bin/ip"
+cat > "$work/bin/ss" <<'MOCK'
+#!/usr/bin/env bash
+if [[ -n "${SS_MOCK_PORT:-}" ]]; then
+    printf 'LISTEN 0 128 0.0.0.0:%s 0.0.0.0:* users:(("sshd",pid=123,fd=3))\n' "$SS_MOCK_PORT"
+fi
+MOCK
+chmod +x "$work/bin/ss"
 (
     CONF="$work/wizard.conf"
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
     # Accept all suggested addresses with Enter; then add another IP.
-    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\n\ny\n198.51.100.80\nn' > "$work/wizard-log"
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'\ny\n198.51.100.80\nn' > "$work/wizard-log"
     grep -Fxq 'SSH_PORT=2222' "$CONF"
+    grep -Fq "Automatically using detected SSH TCP port 2222" "$work/wizard-log"
+    ! grep -Fq "Use detected SSH port" "$work/wizard-log"
     grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
     grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
     grep -Fxq 'ALLOW=198.51.100.80/32' "$CONF"
@@ -103,12 +112,12 @@ chmod +x "$work/bin/ip"
     SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' render_rules "$CONF" > "$work/wizard-rules"
     # Decline bulk approval and approve only the current SSH host.
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
-    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\nn\ny\nn\nn'
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'n\ny\nn\nn'
     grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
     ! grep -q 'ALLOW=192.0.2.0/27' "$CONF"
     # Decline bulk approval and accept each separate suggestion with Enter.
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
-    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\nn\n\n\nn' > "$work/individual-log"
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'n\n\n\nn' > "$work/individual-log"
     grep -Fq 'Allow access from this network (192.0.2.0/27)? [Y/n]' "$work/individual-log"
     grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
     grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
@@ -122,6 +131,11 @@ chmod +x "$work/bin/ip"
     SSH_CONNECTION= suggest_allowlist <<< $'y\nn'
     grep -Fxq 'SSH_PORT=0' "$CONF"
     grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
+    printf '%s\n' 'SSH_PORT=22' > "$CONF"
+    SS_MOCK_PORT=2200 SSH_CONNECTION= suggest_allowlist <<< $'y\nn' > "$work/console-port"
+    grep -Fxq 'SSH_PORT=2200' "$CONF"
+    grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
+    grep -Fq 'Automatically using detected SSH TCP port 2200' "$work/console-port"
     cp "$work/before" "$CONF"
     if SSH_CONNECTION= suggest_allowlist <<< y; then exit 1; fi
     cmp "$work/before" "$CONF"
@@ -147,7 +161,7 @@ safe_config() { :; }
 suggest_allowlist() { echo wizard >> "$CONFIGURE_LOG"; }
 render_rules() { :; }
 nano() { echo editor >> "$CONFIGURE_LOG"; }
-apply_rules() { echo apply >> "$CONFIGURE_LOG"; }
+apply_once() { echo apply >> "$CONFIGURE_LOG"; }
 configure_rules
 test "$(tail -n2 "$CONFIGURE_LOG")" = $'wizard\napply'
 edit_config
@@ -156,6 +170,24 @@ interactive_session() { return 1; }
 configure_after_setup
 test "$(wc -l < "$CONFIGURE_LOG")" = 4
 echo "PASS: automatic guided setup, advanced editor only on request, and noninteractive skip"
+(
+    attempts=0
+    apply_once() { attempts=$((attempts+1)); if (( attempts == 1 )); then return 4; fi; }
+    prepare_allowlist() { :; }
+    apply_with_retry configure <<< R
+    test "$attempts" = 2
+    attempts=0
+    rc=0
+    apply_with_retry configure <<< S || rc=$?
+    test "$rc" = 3
+    test "$attempts" = 1
+    apply_once() { return 1; }
+    rc=0
+    apply_with_retry configure <<< R || rc=$?
+    test "$rc" = 1
+)
+echo "PASS: only successful rollback offers retry or skip; rollback failures stop"
+
 # Test the setup entry point itself without touching any host path.
 CONF="$work/setup.conf"
 DIR="$work/setup-dir"
