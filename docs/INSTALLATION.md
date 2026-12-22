@@ -33,14 +33,14 @@ From your normal sudo-enabled user on a disposable Debian VM, copy and run the w
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/9a4cc2f8a3787eae4a9d94742f3d16506b286044/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/f44fc4b84f7940bac95bf75ae1b11770c41d5eed/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' '5a4e6fd4f2429701a6b83bd62a95265f084abeb0e647e965a566b2a10b78f37a' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' '7d7c87ec263a7dea8a2239dd01fc0325f6db67f46052d020c7eb70c05cbf3b87' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
 
-On a clean VM, the script installs dependencies, verifies the Plex APT signing key, installs Plex and creates the NAS manager.
+On a clean VM, the script automatically refreshes and fully upgrades Debian packages (including dependency-related removals), installs dependencies, verifies the Plex APT signing key, installs the current public Plex APT candidate and creates the NAS manager. The package change report shows what was added, updated or removed and whether a reboot is requested. No automatic reboot.
 
 At the NAS wizard, supply the storage address and credentials or enter **S** to skip. NAS access defaults to read-only. After a failed authentication or mount, answer Y (default) to retry or N to skip storage setup. If you skip, Plex remains stopped until the NAS is configured. To configure it later, follow the [NAS setup guide](NAS.md).
 
