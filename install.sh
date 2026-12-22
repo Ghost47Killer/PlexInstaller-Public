@@ -3,6 +3,28 @@
 set -Eeuo pipefail
 umask 077
 
+# Color only human-facing status labels; keep redirected output clean.
+status_label() {
+    local label="$1" color=
+    if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+        case "$label" in
+            OK|PASS|RESTORED|CREATED|ON) color=32;;
+            UPDATED) color=36;;
+            UNCHANGED|INFO|OFF) color=37;;
+            PRESERVED) color=94;;
+            REPAIR) color=33;;
+            REVIEW|FAIL|ERROR) color=31;;
+        esac
+    fi
+    if [[ -n "$color" ]]; then printf '\033[%sm[%s]\033[0m' "$color" "$label"
+    else printf '[%s]' "$label"; fi
+}
+status_line() {
+    printf '  '
+    status_label "$1"
+    printf '%s\n' "$2"
+}
+
 VERSION=1.5
 BASE=
 CONF=/etc/plex-nas.conf
@@ -199,9 +221,9 @@ plex_payload_present() {
         [[ -f "$BASE/lib/systemd/system/plexmediaserver.service" || -f "$BASE/usr/lib/systemd/system/plexmediaserver.service" ]]
 }
 HEALTH_MISSING=0 HEALTH_BLOCKED=0
-health_missing() { printf '  [REPAIR] %s\n' "$1"; HEALTH_MISSING=1; }
-health_blocked() { printf '  [REVIEW] %s\n' "$1"; HEALTH_BLOCKED=1; }
-health_ok() { printf '  [OK] %s\n' "$1"; }
+health_missing() { status_line REPAIR " $1"; HEALTH_MISSING=1; }
+health_blocked() { status_line REVIEW " $1"; HEALTH_BLOCKED=1; }
+health_ok() { status_line OK " $1"; }
 safe_owned_file() {
     local mode owner
     [[ -f "$BASE$1" && ! -L "$BASE$1" ]] || return 1
@@ -226,7 +248,7 @@ health_check() {
     if package_installed && plex_payload_present; then health_ok "Plex Media Server installed"
     else health_missing "Plex Media Server package, executable or vendor service"; fi
     if systemctl is-active --quiet plexmediaserver.service; then health_ok "Plex service running"
-    else echo "  [INFO] Plex service stopped"; fi
+    else status_line INFO " Plex service stopped"; fi
     local -a missing=()
     for pkg in "${REQUIRED_PACKAGES[@]}"; do dependency_healthy "$pkg" || missing+=("$pkg"); done
     if (( ${#missing[@]} )); then health_missing "Dependencies: ${missing[*]}"; else health_ok "Debian dependencies installed"; fi
@@ -287,7 +309,7 @@ health_check() {
             if systemctl is-active --quiet plex-nas.timer && systemctl is-enabled --quiet plex-nas.timer; then health_ok "Automatic recovery enabled"
             else health_missing "NAS recovery is enabled in settings but timer is unavailable or inactive"; fi
         elif [[ "$enabled" == no ]]; then
-            echo "  [OFF]  NAS setup disabled; Plex remains stopped"
+            status_line OFF "  NAS setup disabled; Plex remains stopped"
         fi
     fi
     if (( HEALTH_BLOCKED )); then printf '\nCore status: REVIEW REQUIRED. Unknown files or lost settings will not be overwritten.\n'; return 5; fi
@@ -1636,42 +1658,42 @@ uninstall_managed() {
 report_file_change() {
     local label="$1" path="$2"
     if [[ ! -f "$BASE$path" ]]; then
-        printf '  [REVIEW]   %s still missing\n' "$label"
+        status_line REVIEW "   $label still missing"
     elif [[ ! -f "$BACKUP/files$path" ]]; then
-        printf '  [RESTORED] %s\n' "$label"
+        status_line RESTORED " $label"
     elif cmp -s "$BASE$path" "$BACKUP/files$path"; then
-        printf '  [UNCHANGED] %s\n' "$label"
+        status_line UNCHANGED " $label"
     else
-        printf '  [UPDATED]  %s\n' "$label"
+        status_line UPDATED "  $label"
     fi
 }
 report_managed_changes() {
     local pkg enabled
     printf '\n%s\n%s\n' 'UPDATE / REPAIR CHANGE REPORT' '=================================================='
     case "$PLEX_PACKAGE_ACTION" in
-        restored) echo '  [RESTORED] Plex Media Server package';;
-        reinstalled) echo '  [RESTORED] Plex Media Server package files (reinstalled)';;
-        *) echo '  [UNCHANGED] Plex Media Server package';;
+        restored) status_line RESTORED ' Plex Media Server package';;
+        reinstalled) status_line RESTORED ' Plex Media Server package files (reinstalled)';;
+        *) status_line UNCHANGED ' Plex Media Server package';;
     esac
-    for pkg in "${REPAIRED_PACKAGES[@]}"; do printf '  [RESTORED] Dependency: %s\n' "$pkg"; done
-    for pkg in "${REINSTALLED_PACKAGES[@]}"; do printf '  [RESTORED] Dependency files: %s (reinstalled)\n' "$pkg"; done
-    if (( ${#REPAIRED_PACKAGES[@]} == 0 && ${#REINSTALLED_PACKAGES[@]} == 0 )); then echo '  [UNCHANGED] Required Debian dependencies'; fi
+    for pkg in "${REPAIRED_PACKAGES[@]}"; do status_line RESTORED " Dependency: $pkg"; done
+    for pkg in "${REINSTALLED_PACKAGES[@]}"; do status_line RESTORED " Dependency files: $pkg (reinstalled)"; done
+    if (( ${#REPAIRED_PACKAGES[@]} == 0 && ${#REINSTALLED_PACKAGES[@]} == 0 )); then status_line UNCHANGED ' Required Debian dependencies'; fi
     report_file_change 'Plex update repository' /etc/apt/sources.list.d/plex.list
     report_file_change 'Plex signing key' /etc/apt/keyrings/plexmediaserver.v2.gpg
     report_file_change 'NAS management command' "$MANAGER"
     report_file_change 'NAS recovery service' /etc/systemd/system/plex-nas.service
     report_file_change 'NAS recovery timer' /etc/systemd/system/plex-nas.timer
     report_file_change 'Plex startup protection' /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf
-    if cmp -s "$BASE$CONF" "$BACKUP/files$CONF"; then echo '  [PRESERVED] NAS settings (unchanged)'
-    else echo '  [REVIEW] NAS settings differ from the saved backup' >&2; return 1; fi
-    if (( REPAIR_MOUNT_CREATED )); then echo '  [RESTORED] NAS mount directory'; else echo '  [PRESERVED] NAS mount directory'; fi
+    if cmp -s "$BASE$CONF" "$BACKUP/files$CONF"; then status_line PRESERVED ' NAS settings (unchanged)'
+    else status_line REVIEW ' NAS settings differ from the saved backup' >&2; return 1; fi
+    if (( REPAIR_MOUNT_CREATED )); then status_line RESTORED ' NAS mount directory'; else status_line PRESERVED ' NAS mount directory'; fi
     enabled=$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")
     if [[ "$enabled" == yes ]] && systemctl is-active --quiet plex-nas.timer; then
-        if [[ "${WAS_ACTIVE[plex-nas.timer]}" == yes ]]; then echo '  [UNCHANGED] Automatic recovery active'
-        else echo '  [RESTORED] Automatic recovery active'; fi
-    elif [[ "$enabled" == no ]]; then echo '  [PRESERVED] NAS recovery disabled by settings'
-    else echo '  [REVIEW] NAS recovery not active'; fi
-    echo '  [PRESERVED] Plex library data and media'
+        if [[ "${WAS_ACTIVE[plex-nas.timer]}" == yes ]]; then status_line UNCHANGED ' Automatic recovery active'
+        else status_line RESTORED ' Automatic recovery active'; fi
+    elif [[ "$enabled" == no ]]; then status_line PRESERVED ' NAS recovery disabled by settings'
+    else status_line REVIEW ' NAS recovery not active'; fi
+    status_line PRESERVED ' Plex library data and media'
     echo "  Managed file backup: $BACKUP"
 }
 
