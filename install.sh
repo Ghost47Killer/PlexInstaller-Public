@@ -889,13 +889,24 @@ skip_config() {
 # INTERACTIVE STORAGE SETUP
 # ==========================================
 
+# Readline supports both terminal erase conventions (Backspace and DEL),
+# cursor edits and bracketed paste. Passwords stay hidden and case-sensitive.
+read_nas_field() {
+    local prompt="$1" variable="$2"
+    if [[ "${3:-}" == secret ]]; then
+        IFS= read -e -r -s -p "$prompt" "$variable" </dev/tty
+    else
+        read -e -r -p "$prompt" "$variable" </dev/tty
+    fi
+}
+
 prompt_address() {
 
     local INPUT
 
     while true; do
 
-        read -rp "Storage IP: " INPUT </dev/tty \
+        read_nas_field "Storage IP: " INPUT \
             || return 1
 
         case "$INPUT" in
@@ -916,7 +927,7 @@ prompt_address() {
 
 retry_or_skip_nas() {
     local choice
-    while read -r -p 'Retry NAS setup? [Y/n]: ' choice; do
+    while read -e -r -p 'Retry NAS setup? [Y/n]: ' choice; do
         case "${choice,,}" in
             ''|y|yes) return 0 ;;
             n|no) return 1 ;;
@@ -930,7 +941,7 @@ retry_or_skip_nas() {
 # two to skip the wizard, or three if the terminal closes.
 keep_current_storage_ip() {
     local choice
-    while read -r -p 'Keep current storage IP? [Y/n]: ' choice; do
+    while read -e -r -p 'Keep current storage IP? [Y/n]: ' choice; do
         case "${choice,,}" in
             ''|y|yes) return 0;;
             n|no) return 1;;
@@ -993,7 +1004,7 @@ configure_storage_wizard() {
         echo "===== AUTHENTICATION ATTEMPT $ATTEMPT ====="
         echo "Storage IP: $NAS_IP"
 
-        read -rp "Username: " NAS_USER </dev/tty \
+        read_nas_field "Username: " NAS_USER \
             || return 1
 
         case "$NAS_USER" in
@@ -1003,13 +1014,12 @@ configure_storage_wizard() {
                 ;;
         esac
 
-        read -rsp "Password: " NAS_PASSWORD </dev/tty \
+        read_nas_field "Password: " NAS_PASSWORD secret \
             || return 1
 
         echo
 
-        read -rp "SMB domain (optional): " \
-            NAS_DOMAIN </dev/tty || return 1
+        read_nas_field "SMB domain (optional): " NAS_DOMAIN || return 1
 
         DISCOVERY_RC=1
         DISCOVERY=""
@@ -1121,7 +1131,7 @@ configure_storage_wizard() {
             echo "[S] Skip storage configuration"
             echo
 
-            read -rp "Select folder: " CHOICE </dev/tty \
+            read_nas_field "Select folder: " CHOICE \
                 || return 1
 
             case "$CHOICE" in
@@ -1132,8 +1142,7 @@ configure_storage_wizard() {
                     ;;
 
                 m|M)
-                    read -rp "Shared folder name: " \
-                        SELECTED </dev/tty || return 1
+                    read_nas_field "Shared folder name: " SELECTED || return 1
 
                     if [ -z "$SELECTED" ] ||
                        [[ "$SELECTED" == */* ]]; then
@@ -1163,13 +1172,14 @@ configure_storage_wizard() {
             echo "Storage:    //$NAS_IP/$NAS_SHARE"
             echo "Mount:      $MOUNT"
 
-            read -rp "Allow write access? [y/N]: " \
-                INPUT </dev/tty || return 1
-
-            case "${INPUT:-N}" in
-                y|Y|yes|YES) ACCESS_MODE=rw ;;
-                *) ACCESS_MODE=ro ;;
-            esac
+            while true; do
+                read_nas_field "Allow write access? [y/N]: " INPUT || return 1
+                case "${INPUT,,}" in
+                    y|yes) ACCESS_MODE=rw; break;;
+                    ''|n|no) ACCESS_MODE=ro; break;;
+                    *) echo "Please enter Y or N.";;
+                esac
+            done
 
             ENABLED=yes
             validate_config || return 1
