@@ -1,0 +1,29 @@
+# PlexInstaller v1.5 verification
+
+## Completed local checks
+
+The installer and generated manager parse as Bash. A non-root, disposable Linux test fixture exercised:
+
+- Storage health intervals, transient failure threshold, recovery and authentication backoff.
+- Rejecting read/write mounts under a read-only policy and rejecting missing mount security flags; unsafe mounts bypass the grace period.
+- Standalone installation flow with no prior managed version, using simulated package and systemd operations.
+- Upgrade with a byte-identical existing NAS configuration, previous timer and Plex running state, and no package-manager invocation.
+- Injected failure in both initial install and upgrade, restoring managed file contents and prior service state.
+- Exactly one expected primary signing key required, rejecting additional or wrong primary keys.
+
+Run `bash tests/run.sh` from the repository root to reproduce. The fake package manager does not prove the real Plex APT endpoint or installation. The tests do not start actual systemd services, mount CIFS, or establish live playback.
+
+## Live acceptance before stable release
+
+Use a disposable Debian systemd VM and an isolated SMB share (not production).
+
+1. Fresh install without any old version. Confirm dependencies, signing key, Plex package, manager version, and service/timer state. Install in interactive mode and separately test `--no-configure`.
+2. Configure a read-only NAS share. Confirm `findmnt -M /mnt/Plex -o SOURCE,VFS-OPTIONS`, Plex playback, claim flow, and that writes through the Plex user are denied. Confirm no network settings or unrelated fstab entries changed.
+3. Interrupt storage briefly and verify playback is not unnecessarily stopped while the expected safe mount exists. Test prolonged disconnect, NAS reboot with delayed SMB availability, wrong credentials and exponential retry backoff, and automatic playback recovery. Do not use forced or lazy unmounts; a kernel D-state operation can resist user-space timeouts.
+4. Reboot the VM with storage online and offline. Check recovery after storage returns. Confirm startup never accepts the wrong share or mount permissions.
+5. Snapshot a v1.3 installation with a test library and saved config, then upgrade directly to v1.5. Verify config hash, Plex library/settings, unchanged Plex package version, existing service state, and playback. Simulate an interruption at managed-file replacement and verify rollback; do not expose configuration backups or their credentials.
+6. Perform a normal official APT package update on the isolated VM; confirm the systemd drop-in still gates Plex startup and media is accessible.
+
+Managed-file/service rollback is attempted on handled errors and INT/TERM. APT packages are not downgraded, and power loss/SIGKILL requires inspection and recovery from the root-only backup or VM snapshot. The installer reports rollback failures rather than claiming success. The NAS wizard runs after the core setup commits, so cancelled or failed initial NAS configuration leaves the manager installed and can be retried.
+
+Do not deploy to a production VM until these live tests pass.
