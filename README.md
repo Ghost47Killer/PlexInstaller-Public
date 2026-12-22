@@ -24,14 +24,14 @@ Run this command from a normal sudo-enabled user (not a root login) on a disposa
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/f44fc4b84f7940bac95bf75ae1b11770c41d5eed/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/ba7c6ed893ac9a583a8f3681171c1037e20f969b/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' '7d7c87ec263a7dea8a2239dd01fc0325f6db67f46052d020c7eb70c05cbf3b87' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' 'd00a1d4a03c9d414b9a6739c25cd67311616d4e1c4f59da63f2e5caeefed4e7d' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
 
-On a new VM, the script automatically updates Debian, then installs the current public Plex release and its dependencies. If PlexInstaller is already installed, it checks installed components and offers **Update / Repair**, **Reconfigure**, **Uninstall**, or **Exit**. Update / Repair automatically upgrades the Debian guest and Plex, then returns to the menu. Reconfigure also returns to the menu. Uninstall retains local Plex data by default and offers an explicitly confirmed clean reset. NAS configuration can be skipped. Optional firewall setup is offered at the end (default Yes). The wizard shows your SSH client and active IPv4 networks together for bulk or individual approval.
+On a new VM, the script automatically updates Debian, then installs the current public Plex release and its dependencies. If PlexInstaller is already installed, it checks installed components and offers **Update / Repair**, **Reconfigure**, **Uninstall**, **Reset Plex**, or **Exit**. Update / Repair automatically upgrades the Debian guest and Plex, then returns to the menu. Reconfigure and Reset Plex also return to the menu. Reset Plex erases the local server data without uninstalling the application or changing NAS and firewall settings. Uninstall retains local data by default. NAS configuration can be skipped. Optional firewall setup is offered at the end (default Yes). The wizard shows your SSH client and active IPv4 networks together for bulk or individual approval.
 
 ## Documentation
 
