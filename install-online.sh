@@ -25,12 +25,12 @@ status_line() {
     printf '%s\n' "$2"
 }
 
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/d8616d895ad93c3f97f06b052c4307b9c2b11c5d/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/632834d38bf305ee4f4ec825b2794c36a239f370/firewall.sh'
-FIREWALL_SHA256='18be49d3f5cceff6557b64c7868a73b6dc55e9e1b90053bc1e3265fce6444035'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/86ebbe1b3f851537ab6afdcd98eaa93869121d54/install.sh'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/477b6cb4c32b50ca7e44ebffefdfc6b40f8c23e5/firewall.sh'
+FIREWALL_SHA256='a6444a62e48d2f8accf92883a1df8ef1c3bfbc41372e9e9bf1acba24769836e3'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='51acc27e0907a7018d6362001570eaf90cf68eeee3cafa069751929a31086d9b'
+INSTALL_SHA256='1bab8ac7d6da63137f5496bed50de0659946dfe8424ba2370b4b8ace572f4d9a'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -65,47 +65,181 @@ plex_package_present() {
     status=$(dpkg-query -W -f='${db:Status-Status}' plexmediaserver 2>/dev/null || true)
     case "$status" in ''|not-installed|config-files) return 1;; *) return 0;; esac
 }
-firewall_present() { [[ -f /usr/local/sbin/plex-firewall && -f /etc/systemd/system/plexinstaller-firewall.service ]]; }
+FIREWALL_CONF=/etc/plex-firewall.conf
+FIREWALL_RULES=/etc/plexinstaller/firewall.nft
+FIREWALL_MANAGER=/usr/local/sbin/plex-firewall
+FIREWALL_UNIT=/etc/systemd/system/plexinstaller-firewall.service
+FIREWALL_JOURNAL=/etc/plexinstaller/.firewall-transaction
+firewall_present() { [[ -f "$FIREWALL_MANAGER" && -f "$FIREWALL_UNIT" ]]; }
 firewall_footprint() {
-    [[ -e /usr/local/sbin/plex-firewall || -L /usr/local/sbin/plex-firewall ||
-       -e /etc/plex-firewall.conf || -L /etc/plex-firewall.conf ||
-       -e /etc/systemd/system/plexinstaller-firewall.service || -L /etc/systemd/system/plexinstaller-firewall.service ||
-       -e /etc/plexinstaller/firewall.nft || -L /etc/plexinstaller/firewall.nft ]]
+    local path
+    for path in "$FIREWALL_MANAGER" "$FIREWALL_CONF" "$FIREWALL_UNIT" "$FIREWALL_RULES" "$FIREWALL_JOURNAL"; do
+        if [[ -e "$path" || -L "$path" ]]; then return 0; fi
+    done
+    return 1
 }
+
+# Normalize only the managed ruleset grammar; reject other tables, chains,
+# expressions or missing base protections. Compare access semantics, not
+# nft's formatting of singleton sets, host prefixes, names or CIDR order.
+firewall_rule_fingerprint() {
+    python3 - "$1" <<'PYRULES'
+import ipaddress, json, re, sys
+from pathlib import Path
+def canonical(line):
+    return " ".join(line.split()).rstrip(";")
+try:
+    rows = [canonical(x) for x in Path(sys.argv[1]).read_text().splitlines() if x.strip()]
+    if len(rows) < 12 or rows[:2] != ["table inet plexinstaller {", "chain input {"] or rows[-2:] != ["}", "}"]:
+        raise ValueError("unexpected table or chain")
+    if rows[2] not in ("type filter hook input priority filter; policy drop", "type filter hook input priority 0; policy drop"):
+        raise ValueError("missing default-drop input policy")
+    fixed = rows[3:10]
+    fixed[0] = fixed[0].replace("iifname lo ", 'iifname "lo" ')
+    fixed[2] = re.sub(r"ct state\s*\{?\s*(established\s*,\s*related|related\s*,\s*established)\s*\}?\s+accept", "ct state established,related accept", fixed[2])
+    fixed[3] = fixed[3].replace("ip protocol 1 ", "ip protocol icmp ")
+    fixed[4] = fixed[4].replace("meta l4proto 58 ", "meta l4proto ipv6-icmp ")
+    if fixed != ['iifname "lo" accept', "ct state invalid drop", "ct state established,related accept",
+                  "ip protocol icmp accept", "meta l4proto ipv6-icmp accept", "udp sport 67 udp dport 68 accept",
+                  "ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept"]:
+        raise ValueError("missing or changed essential rules")
+    access = {}
+    for row in rows[10:-2]:
+        m = re.fullmatch(r"(ip6?) saddr (\{[^}]+\}|\S+) (tcp|udp) dport ([0-9]+) accept", row)
+        if not m:
+            raise ValueError("unexpected managed rule")
+        family, source, proto, port = m.groups()
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise ValueError("invalid destination port")
+        nets = access.setdefault((family, proto, port), [])
+        for value in source.strip("{} ").split(","):
+            value = value.strip()
+            if "-" in value:
+                first, last = (ipaddress.ip_address(x) for x in value.split("-",1))
+                incoming = list(ipaddress.summarize_address_range(first,last))
+            else:
+                incoming = [ipaddress.ip_network(value, strict=False)]
+            for net in incoming:
+                if net.version != (6 if family=="ip6" else 4) or net.prefixlen == 0:
+                    raise ValueError("invalid source network")
+                nets.append(net)
+    if not any(proto=="tcp" and port==32400 for _,proto,port in access):
+        raise ValueError("no confirmed Plex access")
+    print(json.dumps([[list(k), [str(n) for n in ipaddress.collapse_addresses(v)]] for k,v in sorted(access.items())]))
+except (OSError, ValueError) as exc:
+    print(f"Firewall rules failed policy validation: {exc}", file=sys.stderr)
+    sys.exit(1)
+PYRULES
+}
+
+verify_firewall_policy() (
+    set -euo pipefail
+    local work live=no saved_fp live_fp proposed_fp
+    work=$(mktemp -d) || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    if ! download_verified "$FIREWALL_URL" "$FIREWALL_SHA256" "$work/firewall.sh"; then
+        status_line REVIEW ' Could not download the verified firewall validator.'; return 1
+    fi
+    if ! SSH_CONNECTION= bash -c 'source "$1"; render_rules "$2" validate' _ "$work/firewall.sh" "$FIREWALL_CONF"; then
+        status_line REVIEW ' Saved firewall allowlist is invalid.'; return 1
+    fi
+    status_line OK ' Saved allowlist syntax'
+    if nft -n list table inet plexinstaller > "$work/live" 2>/dev/null; then live=yes
+    elif ! nft -n list ruleset >/dev/null 2>&1; then
+        status_line REVIEW ' Cannot inspect live nftables rules.'; return 1
+    fi
+    if [[ ! -f "$FIREWALL_RULES" ]]; then
+        if [[ "$live" == yes ]] || systemctl is-enabled --quiet "$(basename "$FIREWALL_UNIT")"; then
+            status_line REVIEW ' Firewall is live/enabled without confirmed rules; review before changing it.'; return 1
+        fi
+        status_line OFF ' No confirmed firewall rules (choose Reconfigure to enable)'
+        return 0
+    fi
+    saved_fp=$(firewall_rule_fingerprint "$FIREWALL_RULES") ||
+        { status_line REVIEW ' Confirmed firewall rules are malformed or unsafe.'; return 1; }
+    # nft --check validates the replacement in the kernel without applying it.
+    if [[ "$live" == yes ]]; then printf 'delete table inet plexinstaller\n' > "$work/check"
+    else : > "$work/check"; fi
+    cat "$FIREWALL_RULES" >> "$work/check" || return 1
+    if ! nft --check -f "$work/check" >/dev/null 2>&1; then
+        status_line REVIEW ' Confirmed rules failed nftables kernel validation.'; return 1
+    fi
+    status_line OK ' Confirmed firewall rules validated'
+    if SSH_CONNECTION= bash -c 'source "$1"; render_rules "$2"' _ "$work/firewall.sh" "$FIREWALL_CONF" > "$work/proposed" 2>/dev/null &&
+       proposed_fp=$(firewall_rule_fingerprint "$work/proposed") && [[ "$proposed_fp" == "$saved_fp" ]]; then
+        status_line OK ' Allowlist matches confirmed rules'
+    else
+        status_line INFO ' Allowlist contains unapplied changes (choose Reconfigure or Apply)'
+    fi
+    if [[ "$live" == yes ]]; then
+        live_fp=$(firewall_rule_fingerprint "$work/live") || { status_line REVIEW ' Unexpected live firewall structure.'; return 1; }
+        if [[ "$live_fp" != "$saved_fp" ]]; then
+            status_line REVIEW ' Active firewall differs from confirmed rules.'; return 1
+        fi
+        status_line OK ' Live rules match confirmed rules'
+        if systemctl is-enabled --quiet "$(basename "$FIREWALL_UNIT")" &&
+           systemctl is-active --quiet "$(basename "$FIREWALL_UNIT")"; then
+            status_line OK ' Firewall service enabled for reboot'
+        else
+            status_line REVIEW ' Active rules are not confirmed persistent across reboot.'; return 1
+        fi
+    elif systemctl is-enabled --quiet "$(basename "$FIREWALL_UNIT")"; then
+        status_line REVIEW ' Firewall is enabled but no active managed table was found.'; return 1
+    else
+        status_line OFF ' Firewall intentionally inactive (choose Reconfigure to enable)'
+    fi
+)
 firewall_health() {
     local missing=0 blocked=0 path cmd label deps_missing=0
     printf '\n%s\n%s\n' 'OPTIONAL FIREWALL' '--------------------------------------------------'
-    if ! firewall_footprint; then status_line OFF '  Firewall manager not installed (optional)'; return 0; fi
-    path=/etc/plex-firewall.conf
+    if ! firewall_footprint; then status_line OFF ' Firewall manager not installed (optional)'; return 0; fi
+    local firewall_dir
+    firewall_dir=$(dirname "$FIREWALL_RULES")
+    if [[ -e "$firewall_dir" || -L "$firewall_dir" ]]; then
+        if [[ ! -d "$firewall_dir" || -L "$firewall_dir" || "$(stat -c '%u:%a' "$firewall_dir" 2>/dev/null || true)" != 0:700 ]]; then
+            status_line REVIEW ' Unsafe firewall state directory; expected root-owned mode 700.'
+            blocked=1
+        fi
+    fi
+    if [[ -e "$FIREWALL_JOURNAL" || -L "$FIREWALL_JOURNAL" ]]; then
+        status_line REVIEW ' Interrupted firewall transaction; run sudo plex-firewall recover from the VM console.'
+        blocked=1
+    fi
+    path="$FIREWALL_CONF"
     if [[ ! -f "$path" || -L "$path" || "$(stat -c '%u:%a' "$path" 2>/dev/null || true)" != 0:600 ]]; then
         status_line REVIEW ' Firewall allowlist missing or unsafe; restore manually before repair'; blocked=1
-    else status_line OK ' Saved firewall allowlist'; fi
-    for path in /usr/local/sbin/plex-firewall /etc/systemd/system/plexinstaller-firewall.service; do
-        if [[ "$path" == /usr/local/sbin/plex-firewall ]]; then label="Firewall manager"; else label="Firewall service"; fi
+    fi
+    for path in "$FIREWALL_MANAGER" "$FIREWALL_UNIT"; do
+        if [[ "$path" == "$FIREWALL_MANAGER" ]]; then label="Firewall manager"; else label="Firewall service"; fi
         if [[ ! -e "$path" && ! -L "$path" ]]; then status_line REPAIR " $label missing"; missing=1
         elif [[ ! -f "$path" || -L "$path" || "$(stat -c %u "$path")" != 0 || -n "$(find "$path" -maxdepth 0 -perm /022 -print)" ]]; then
             status_line REVIEW " Unexpected $path"; blocked=1
-        elif [[ "$path" == /usr/local/sbin/plex-firewall ]] && ! grep -Fq 'Optional host-only nftables firewall' "$path"; then
+        elif [[ "$path" == "$FIREWALL_MANAGER" ]] && ! grep -Fq 'Optional host-only nftables firewall' "$path"; then
             status_line REVIEW ' Unrecognized firewall manager'; blocked=1
-        elif [[ "$path" == /etc/systemd/system/plexinstaller-firewall.service ]] && ! grep -Fxq 'ExecStart=/usr/local/sbin/plex-firewall boot' "$path"; then
+        elif [[ "$path" == "$FIREWALL_UNIT" ]] && ! grep -Fxq 'ExecStart=/usr/local/sbin/plex-firewall boot' "$path"; then
             status_line REVIEW ' Unrecognized firewall service'; blocked=1
-        elif [[ "$path" == /usr/local/sbin/plex-firewall && ! -x "$path" ]]; then
+        elif [[ "$path" == "$FIREWALL_MANAGER" && ! -x "$path" ]]; then
             status_line REPAIR ' Firewall manager not executable'; missing=1
         else status_line OK " $label"; fi
     done
-    for cmd in nft python3 nano ip; do if ! command -v "$cmd" >/dev/null; then status_line REPAIR " Firewall dependency $cmd missing"; deps_missing=1; missing=1; fi; done
-    for cmd in nftables python3 nano iproute2; do
-        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$cmd" 2>/dev/null || true)" != installed ]]; then status_line REPAIR " Firewall package $cmd missing"; deps_missing=1; missing=1; fi
+    for cmd in nft python3 nano ip; do
+        if ! command -v "$cmd" >/dev/null; then status_line REPAIR " Firewall dependency $cmd missing"; deps_missing=1; missing=1; fi
     done
-    if (( deps_missing == 0 )); then status_line OK " Firewall dependencies installed"; fi
-    if [[ -e /etc/plexinstaller/firewall.nft || -L /etc/plexinstaller/firewall.nft ]]; then
-        if [[ -f /etc/plexinstaller/firewall.nft && ! -L /etc/plexinstaller/firewall.nft && "$(stat -c %u /etc/plexinstaller/firewall.nft)" == 0 && -z "$(find /etc/plexinstaller/firewall.nft -maxdepth 0 -perm /022 -print)" ]]; then
-            status_line OK ' Saved firewall rules'
-            if command -v nft >/dev/null && ! nft list table inet plexinstaller >/dev/null 2>&1; then
-                status_line OFF '  Firewall rules inactive (choose Reconfigure)'
-            elif command -v nft >/dev/null; then status_line OK ' Firewall rules active'; fi
-        else status_line REVIEW ' Unexpected saved firewall rules path'; blocked=1; fi
-    else status_line OFF '  No confirmed firewall rules (choose Reconfigure to enable)'; fi
+    for cmd in nftables python3 nano iproute2; do
+        if [[ "$(dpkg-query -W -f='${db:Status-Status}' "$cmd" 2>/dev/null || true)" != installed ]]; then
+            status_line REPAIR " Firewall package $cmd missing"; deps_missing=1; missing=1
+        fi
+    done
+    if (( deps_missing == 0 )); then status_line OK ' Firewall dependencies installed'; fi
+    if [[ -e "$FIREWALL_RULES" || -L "$FIREWALL_RULES" ]]; then
+        if [[ ! -f "$FIREWALL_RULES" || -L "$FIREWALL_RULES" || "$(stat -c '%u:%a' "$FIREWALL_RULES" 2>/dev/null || true)" != 0:600 ]]; then
+            status_line REVIEW ' Unexpected confirmed firewall rules path'; blocked=1
+        fi
+    fi
+    if (( blocked == 0 && deps_missing == 0 )); then
+        verify_firewall_policy || blocked=1
+    fi
     (( blocked == 0 )) || return 5
     (( missing == 0 )) || return 4
     return 0
