@@ -28,7 +28,7 @@ At the NAS wizard, supply the storage address and credentials or enter **S** to 
 Run the same command from the main page again. The installer detects its managed configuration, performs a read-only health check grouped into Plex/system, NAS/recovery, firewall, and overall status, then offers:
 
 1. **Update / Repair:** the health check selects the appropriate operation automatically. Healthy components are updated; missing known dependencies, Plex package/executable, installer-managed services and signing key, and existing firewall manager components are restored while preserving saved settings. Services may restart. A change report lists restored, updated, unchanged and preserved items; health is rechecked afterward. Unsafe or unknown files require manual review. Routine Plex package updates use [APT](MAINTENANCE.md).
-2. **Reconfigure:** choose NAS storage and/or firewall configuration separately (both default Yes when prompted), without reinstalling Plex.
+2. **Reconfigure:** view saved NAS settings and current mount/recovery status (never the password), or view current live firewall access, then choose whether to modify each (both default Yes when prompted), without reinstalling Plex.
 3. **Uninstall Plex:** stop Plex and managed recovery, disconnect the SMB mount, remove the Plex package without purging, remove managed local NAS configuration and services, and optionally remove the managed firewall (default Yes after the uninstall confirmation). The local Plex library database is retained; the remote NAS is not modified. Back up your library before proceeding. Confirm by typing `UNINSTALL`.
 0. **Exit:** make no changes.
 
