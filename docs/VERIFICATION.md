@@ -22,6 +22,8 @@ Run `bash tests/run.sh` from the repository root to reproduce. The fake package 
 
 - Mocked health/repair checks distinguish healthy and missing components, repair missing packages and manager files, reinstall a missing Plex executable, restore enabled recovery while leaving disabled recovery off, and preserve existing configuration bytes. Unknown files or missing NAS settings block repair; injected failure restores managed files. The bootstrap rechecks health and refreshes existing firewall code without applying rules.
 
+- NAS failure prompts accept Retry or Skip explicitly, reject invalid input, and preserve the read-only access default. Automated recovery after successful setup is unchanged.
+
 ## Debian installation finding
 
 A real Debian installation successfully downloaded and verified PlexInstaller, installed the dependencies, verified the Plex APT repository, and downloaded Plex Media Server 1.43.6.11212. The vendor's pre-install check rejected the temporary full-service systemd mask and the installer reported successful managed-file rollback. The candidate now uses a transient systemd condition drop-in rather than a full-service mask. The regression fixture now models the vendor's full-override rejection, confirms the guard exists during simulated package install, and exercises rollback on both package-install and later failures. All local tests passed; the corrected fresh installation was reported working; NAS and firewall acceptance are still pending.
