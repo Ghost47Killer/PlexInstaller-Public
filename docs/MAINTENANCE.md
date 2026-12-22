@@ -8,6 +8,6 @@ Rerun the [main page command](../README.md#install). It checks the Plex package 
 
 Keep automatic remote access, Relay, GDM, DLNA and unauthenticated networks disabled unless needed. Disable automatic emptying of library trash. Use a NAS account with minimum permissions.
 
-Use Update / Repair to upgrade the guest and Plex using the official signed APT repository. Debian's resolver selects dependency changes and the installer automatically approves the ordinary upgrade. The installer lists the changed packages and indicates if package hooks request a reboot. Managed configuration rollback does not reverse package upgrades. Take a VM backup before major maintenance. No software updates or reboots are scheduled automatically.
+Fresh installation automatically upgrades Debian before installing Plex. Use Update / Repair afterward to upgrade the guest and Plex using the official signed APT repository. Debian's resolver selects dependency changes and the installer automatically approves the ordinary upgrade. The installer lists the changed packages and indicates if package hooks request a reboot. Managed configuration rollback does not reverse package upgrades. Take a VM backup before major maintenance. No software updates or reboots are scheduled automatically.
 
 [Back to documentation home](../README.md)
