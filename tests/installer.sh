@@ -9,6 +9,23 @@ if [[ "${1:-}" != worker ]]; then
     trap 'rm -rf "$root"' EXIT
     bash "$script" --help | grep -q -- --upgrade
     bash -n "$script"
+    # Exercise the exact confirmation routine used by the interactive entry point.
+    (
+        source "$script"
+        for answer in UNINSTALL uninstall UnInStAlL $'  UNINSTALL\r' $'\tuninstall\t'; do
+            confirm_uninstall <<< "$answer"
+        done
+        for answer in '' Y 'uninstall now' 'no uninstall' 'uninstall; echo wrong'; do
+            rc=0
+            confirm_uninstall <<< "$answer" > "$root/cancel" || rc=$?
+            test "$rc" = 3
+            grep -Fq 'Uninstall cancelled; nothing removed.' "$root/cancel"
+        done
+        rc=0
+        confirm_uninstall </dev/null || rc=$?
+        test "$rc" = 3
+    )
+    echo "PASS: exact uninstall confirmation accepts case, whitespace and pasted CR; ambiguous input and EOF cancel"
     for scenario in fresh upgrade rollback fresh-rollback package-failure uninstall uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
@@ -264,6 +281,7 @@ if [[ "$scenario" == uninstall* ]]; then
     write_state plex-nas.timer 1 enabled
     write_state plexmediaserver.service 1 disabled
     verify_managed_ownership
+    confirm_uninstall <<< uninstall
     uninstall_managed
 elif [[ "$scenario" == repair* || "$scenario" == health-good ]]; then
     mkdir -p "$BASE/etc/systemd/system/plexmediaserver.service.d" "$BASE/etc/apt/sources.list.d" "$BASE/etc/apt/keyrings" "$BASE/var/lib/plexmediaserver"
