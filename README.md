@@ -4,13 +4,31 @@ Standalone installer for native Plex Media Server on a Debian VM with SMB/CIFS s
 
 **Version 1.5 candidate** — local regression passed; real Debian/NAS acceptance is pending. See [verification](docs/VERIFICATION.md).
 
+## Before installation
+
+Sign in to Debian with a **normal administrative user that has sudo permission**, not directly as root. Stay in your normal shell; use `sudo` only for commands that change system packages or services.
+
+Check your account and sudo access:
+
+```bash
+whoami
+sudo -v
+```
+
+The account name should not be `root`. If `sudo -v` fails, grant your administrator account sudo access before continuing. The installer itself needs elevated privileges for APT and systemd, but you do not need a root login or `sudo -i`.
+
 ## Install directly from the internet
 
-On a disposable Debian VM, copy and run this block. It installs download dependencies first and verifies the exact bootstrap before executing it:
+From your normal sudo-enabled user on a disposable Debian VM, copy and run this block. It installs download dependencies first and verifies the exact bootstrap before executing it:
 
 ```bash
 (
   set -e
+  if [ "$(id -u)" -eq 0 ]; then
+    echo 'Sign in as a normal sudo-enabled user instead of root.' >&2
+    exit 1
+  fi
+  sudo -v
   sudo apt-get update
   sudo apt-get install -y --no-install-recommends ca-certificates curl
   work=$(mktemp -d)
@@ -27,7 +45,7 @@ The online installer downloads and checks the pinned PlexInstaller and optional 
 
 ## Fresh install (no older version required)
 
-On a fresh Debian VM, download and extract the repository or release archive, then run:
+From your normal sudo-enabled user on a fresh Debian VM, download and extract the repository or release archive, then run:
 
 ```bash
 sudo bash install.sh --install
@@ -80,13 +98,9 @@ The optional manager is for a dedicated Debian Plex VM without an existing firew
 sudo bash firewall.sh setup
 ```
 
-Edit the allowlist before enabling anything:
+### Add, remove or change allowed IPs
 
-```bash
-sudo nano /etc/plex-firewall.conf
-```
-
-The file is deliberately simple: one address or CIDR per line; repeat keys as needed. Replace these **documentation-only example addresses** with your actual client and management IPs:
+The file is deliberately simple: one IP address or CIDR per line. Open it with `sudo nano /etc/plex-firewall.conf`. Replace these **documentation-only example addresses** with your actual client and management IPs:
 
 ```ini
 # Devices that can connect to Plex
@@ -99,16 +113,33 @@ SSH_ALLOW=198.51.100.25/32
 SSH_ALLOW=2001:db8:2::25/128
 ```
 
-IPv4 and IPv6 are supported. An individual IP without a prefix is treated as a single host. Unrestricted /0 networks are rejected. If SSH is intentionally disabled, set `SSH_PORT=0`, remove SSH_ALLOW lines and perform setup from the VM console. The default file leaves addresses commented out; rules cannot be applied until configured. See [configuration example](config/plex-firewall.conf.example).
+IPv4 and IPv6 are supported. A single IP without a prefix is treated as a single host. Add another `PLEX_ALLOW=` or `SSH_ALLOW=` line for each device or subnet. To remove access, delete that line or start it with `#`. Keep only one `SSH_PORT=` line. Changes are not active until applied. Unrestricted /0 networks are rejected. If SSH is intentionally disabled, set `SSH_PORT=0`, remove SSH_ALLOW lines and perform setup from the VM console. The default file leaves addresses commented out; rules cannot be applied until configured. See [configuration example](config/plex-firewall.conf.example).
+
+### Edit and apply (copy-ready)
+
+Run this every time you want to add, remove or change an allowed IP:
 
 ```bash
-sudo plex-firewall preview
+sudo nano /etc/plex-firewall.conf &&
+sudo plex-firewall preview &&
 sudo plex-firewall apply
+```
+
+In Nano, save with Ctrl+O, Enter, then exit with Ctrl+X. Review the preview and answer the apply prompt. Apply validates the rules and starts a two-minute rollback timer. Keep the existing connection open and test a **new SSH connection** and Plex access before typing `KEEP`. If you do not confirm, the previous rules are restored.
+
+Check the active rules:
+
+```bash
 sudo plex-firewall status
+```
+
+Only if you want to turn off the managed firewall:
+
+```bash
 sudo plex-firewall disable
 ```
 
-Apply first previews/validates the generated rules, then starts a two-minute rollback timer. Keep your current connection open and test a **new SSH connection** and Plex access before typing KEEP. If you do not confirm, the previous rules are restored. To change IPs later, edit the same file and apply again. Disable removes only the managed rules and leaves your configuration available to edit.
+Disable removes only the managed rules and keeps your allowlist file. Reapply with the same edit-and-apply procedure.
 
 The inbound policy allows loopback, established connections, essential ICMP/DHCP, TCP 32400 from the Plex allowlist, and the configured SSH port only from its management allowlist. Other inbound traffic is dropped, including optional DLNA and discovery ports. Outbound traffic (NAS SMB, DNS, Plex and APT) is unchanged. [Plex port documentation](https://support.plex.tv/articles/201543147-what-network-ports-do-i-need-to-allow-through-my-firewall/). Existing nftables/legacy firewall rules or active/enabled firewall services cause the manager to refuse changes. Always test from a VM console or with a reliable Proxmox console available.
 
