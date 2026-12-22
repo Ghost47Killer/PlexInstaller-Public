@@ -926,6 +926,21 @@ retry_or_skip_nas() {
     return 1
 }
 
+# Return zero to keep the current address, one to enter a new address,
+# two to skip the wizard, or three if the terminal closes.
+keep_current_storage_ip() {
+    local choice
+    while read -r -p 'Keep current storage IP? [Y/n]: ' choice; do
+        case "${choice,,}" in
+            ''|y|yes) return 0;;
+            n|no) return 1;;
+            s|skip) return 2;;
+            *) echo "Please enter Y or N.";;
+        esac
+    done
+    return 3
+}
+
 configure_storage() (
     CONFIG_DIRTY=0 CONFIG_COMMITTED=0 CONFIG_MOUNT_MOVED=0 CONFIG_BACKUP=""
     CONFIG_PREVIOUS_TIMER_ACTIVE=no CONFIG_PREVIOUS_PLEX_ACTIVE=no CONFIG_PREVIOUS_MOUNTED=no
@@ -1050,42 +1065,18 @@ configure_storage_wizard() {
             echo
             echo "Current storage IP: $NAS_IP"
 
-            while true; do
-
-                read -rp \
-                    "Keep current storage IP? [y/N]: " \
-                    INPUT </dev/tty || return 1
-
-                case "${INPUT:-N}" in
-
-                    y|Y|yes|YES)
-                        break
-                        ;;
-
-                    n|N|no|NO)
-
-                        prompt_address
-                        RESULT=$?
-
-                        if [ "$RESULT" -ne 0 ]; then
-                            skip_config
-                            return $?
-                        fi
-
-                        break
-                        ;;
-
-                    s|S)
-                        skip_config
-                        return $?
-                        ;;
-
-                    *)
-                        echo "Please enter Y or N."
-                        ;;
-                esac
-
-            done
+            RESULT=0
+            keep_current_storage_ip </dev/tty || RESULT=$?
+            case "$RESULT" in
+                0) ;;
+                1)
+                    prompt_address
+                    RESULT=$?
+                    if (( RESULT != 0 )); then skip_config; return $?; fi
+                    ;;
+                2) skip_config; return $?;;
+                *) return 1;;
+            esac
 
             echo
             echo "Please enter your credentials again."
