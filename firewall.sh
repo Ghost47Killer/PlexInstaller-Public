@@ -58,7 +58,7 @@ render_rules() {
 import ipaddress, sys
 from pathlib import Path
 try:
-    plex, ssh, port = [], [], 22
+    shared, plex, ssh, port = [], [], [], 22
     extra = []
     port_seen = False
     for no, raw in enumerate(Path(sys.argv[1]).read_text().splitlines(), 1):
@@ -73,11 +73,11 @@ try:
             if port_seen or not value.isdecimal() or not 0 <= int(value) <= 65535:
                 raise ValueError(f"line {no}: one SSH_PORT from 0 to 65535 required")
             port, port_seen = int(value), True
-        elif key in ("PLEX_ALLOW", "SSH_ALLOW"):
+        elif key in ("ALLOW", "PLEX_ALLOW", "SSH_ALLOW"):
             net = ipaddress.ip_network(value, strict=False)
             if net.prefixlen == 0:
                 raise ValueError(f"line {no}: unrestricted /0 allowlists are not permitted")
-            (plex if key == "PLEX_ALLOW" else ssh).append(net)
+            {"ALLOW": shared, "PLEX_ALLOW": plex, "SSH_ALLOW": ssh}[key].append(net)
         elif key in ("ALLOW_TCP", "ALLOW_UDP"):
             fields = value.split()
             if len(fields) != 2 or not fields[1].isdecimal() or not 1 <= int(fields[1]) <= 65535:
@@ -88,12 +88,17 @@ try:
             extra.append((key[6:].lower(), net, int(fields[1])))
         else:
             raise ValueError(f"line {no}: unknown setting {key}")
-    if not plex:
-        raise ValueError("Add at least one PLEX_ALLOW address or CIDR")
-    if port and not ssh:
-        raise ValueError("Add SSH_ALLOW addresses or set SSH_PORT=0 explicitly for console-only use")
     if not port and ssh:
-        raise ValueError("Remove SSH_ALLOW entries when SSH_PORT=0")
+        raise ValueError("Remove legacy SSH_ALLOW entries when SSH_PORT=0")
+    # Shared ALLOW entries grant only Plex and the configured SSH listener.
+    # Legacy service-specific entries retain their existing narrower scope.
+    plex += shared
+    if port:
+        ssh += shared
+    if not plex:
+        raise ValueError("Add at least one ALLOW or PLEX_ALLOW address or CIDR")
+    if port and not ssh:
+        raise ValueError("Add ALLOW or SSH_ALLOW addresses, or set SSH_PORT=0 for console-only use")
     if port == 32400:
         raise ValueError("The SSH port must differ from the Plex port")
     if sys.argv[2]:
@@ -102,7 +107,7 @@ try:
             raise ValueError("Cannot validate current SSH session")
         peer = ipaddress.ip_address(fields[0])
         if not (port == int(fields[3]) and any(peer.version == n.version and peer in n for n in ssh)) and not any(proto == "tcp" and listener == int(fields[3]) and peer.version == net.version and peer in net for proto, net, listener in extra):
-            raise ValueError("Current SSH connection is not covered by SSH_ALLOW and SSH_PORT")
+            raise ValueError("Current SSH connection is not covered by the allowlist and SSH port")
     print("""table inet plexinstaller {
     chain input {
         type filter hook input priority filter; policy drop;
@@ -155,7 +160,7 @@ from pathlib import Path
 conf = Path(sys.argv[1])
 original = conf.read_text()
 lines = original.splitlines()
-allowed = {"PLEX_ALLOW": [], "SSH_ALLOW": []}
+allowed = {"ALLOW": [], "PLEX_ALLOW": [], "SSH_ALLOW": []}
 port, port_index = 22, None
 try:
     for index, line in enumerate(lines):
@@ -181,18 +186,34 @@ def ask(question, default=False):
     return answer.strip().lower() in ({"", "y", "yes"} if default else {"y", "yes"})
 
 def covered(key, net):
-    return any(net.version == n.version and net.subnet_of(n) for n in allowed[key])
+    # Existing per-service entries are respected; adding a shared entry
+    # requires approval if either necessary service is not already covered.
+    return any(net.version == n.version and net.subnet_of(n) for n in allowed[key] + allowed["ALLOW"])
 
-def offer(key, net, label, default=False):
-    if covered(key, net):
-        print(f"{label}: {net} already allowed.")
-    elif ask(f"Allow {label} from {net}?", default):
-        lines.append(f"{key}={net}")
-        allowed[key].append(net)
+def shared_covered(net):
+    return covered("PLEX_ALLOW", net) and (not port or covered("SSH_ALLOW", net))
+
+def add_address(net):
+    if shared_covered(net):
+        print(f"{net} already allowed.")
+        return
+    lines.append(f"ALLOW={net}")
+    allowed["ALLOW"].append(net)
+    print(f"Added {net}.")
+
+def offer(net, default=False):
+    if shared_covered(net):
+        print(f"{net} already allowed.")
+    else:
+        label = "IP" if net.prefixlen == net.max_prefixlen else "network"
+        if ask(f"Allow access from this {label} ({net})?", default):
+            add_address(net)
 
 try:
     with os.fdopen(3) as responses:
         ssh = sys.argv[2].split()
+        candidates = []
+        print("Approved IPs and networks can access Plex TCP 32400 and the configured SSH port only.")
         if ssh:
             try:
                 if len(ssh) != 4:
@@ -203,28 +224,28 @@ try:
                     raise ValueError("Invalid SSH listener port")
                 net = ipaddress.ip_network(str(peer), strict=False)
                 print(f"Detected SSH client: {peer} (server port {ssh_port})")
-                if port != ssh_port and ask(f"Set SSH_PORT to {ssh_port} instead of {port}?", True):
+                if port != ssh_port and ask(f"Use detected SSH port {ssh_port} instead of {port} for approved addresses?", True):
                     port = ssh_port
                     if port_index is None:
                         lines.append(f"SSH_PORT={port}")
                     else:
                         lines[port_index] = f"SSH_PORT={port}"
-                if port == ssh_port:
-                    offer("SSH_ALLOW", net, f"SSH TCP {port}", True)
-                else:
+                if port != ssh_port:
                     print("Warning: the configured SSH port differs from this session. Correct it before applying.")
-                offer("PLEX_ALLOW", net, "Plex TCP 32400")
+                candidates.append(("Current SSH client", net, True))
             except ValueError:
                 print("Could not validate the SSH client; enter the address manually.")
         else:
             print("No SSH client IP detected (console or missing SSH metadata).")
+        print(f"Allowed service ports: Plex TCP 32400" + (f", SSH TCP {port}" if port else "; SSH disabled"))
+
         try:
             raw = subprocess.check_output(["ip", "-j", "address", "show", "up", "scope", "global"], text=True, timeout=10)
             interfaces = json.loads(raw)
         except (OSError, ValueError, subprocess.SubprocessError):
             interfaces = []
             print("Could not detect IPv4 interface networks; enter them manually.")
-        seen = set()
+        seen = {net for _, net, _ in candidates}
         for interface in interfaces:
             name = interface.get("ifname", "")
             if name == "lo":
@@ -240,10 +261,25 @@ try:
                 if local.version != 4 or net.prefixlen == 0 or local.ip.is_loopback or local.ip.is_link_local or local.ip.is_multicast or local.ip.is_unspecified or net in seen:
                     continue
                 seen.add(net)
-                print(f"Interface {name}: {local} (network {net})")
-                offer("PLEX_ALLOW", net, "Plex TCP 32400")
-                if port:
-                    offer("SSH_ALLOW", net, f"SSH TCP {port}")
+                candidates.append((f"{name} ({local})", net, False))
+        print("\nDETECTED IP ADDRESSES & NETWORKS")
+        print("--------------------------------------------------")
+        pending = []
+        for label, net, default in candidates:
+            state = "already allowed" if shared_covered(net) else "new"
+            print(f"  {label:<26} {str(net):<18} [{state}]")
+            if not shared_covered(net):
+                pending.append((label, net, default))
+        if not candidates:
+            print("  No automatic suggestions. Add your IPs manually below.")
+        elif pending:
+            print("Only approve IPs and networks you trust.")
+            if ask("Allow all new IPs and networks listed above?", True):
+                for _, net, _ in pending:
+                    add_address(net)
+            else:
+                for _, net, default in pending:
+                    offer(net, default)
         while ask("Add another allowed IP or CIDR?"):
             print("IP/CIDR: ", end="", flush=True)
             value = responses.readline()
@@ -256,10 +292,8 @@ try:
             except ValueError:
                 print("Invalid or unrestricted network; try again.")
                 continue
-            offer("PLEX_ALLOW", net, "Plex TCP 32400")
-            if port:
-                offer("SSH_ALLOW", net, f"SSH TCP {port}")
-        if not ssh and port and not allowed["SSH_ALLOW"]:
+            add_address(net)
+        if not ssh and port and not (allowed["SSH_ALLOW"] or allowed["ALLOW"]):
             if ask("No SSH addresses selected. Disable SSH access (console-only)?"):
                 port = 0
                 if port_index is None:
@@ -338,13 +372,13 @@ setup() {
         cat > "$CONF" <<'CONFIG'
 # PlexInstaller firewall — edit with sudo nano /etc/plex-firewall.conf
 # One IP address or CIDR per line. Remove # and replace the examples.
-# Plex clients (repeat as needed):
-# PLEX_ALLOW=192.0.2.0/24
+# Allowed IPs/networks: Plex TCP 32400 and SSH on SSH_PORT.
+# Repeat ALLOW for each approved address or network.
+# ALLOW=192.0.2.0/24
+# ALLOW=198.51.100.25/32
 
-# SSH management (repeat as needed; use your actual admin IP/subnet):
 SSH_PORT=22
-# SSH_ALLOW=198.51.100.25/32
-# SSH_PORT=0 is console-only; remove SSH_ALLOW entries if used.
+# SSH_PORT=0 disables the built-in SSH allowance (console-only).
 
 # Optional additional ports (one IP/CIDR and one port per line):
 # ALLOW_TCP=192.0.2.10/32 443
