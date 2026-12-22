@@ -109,16 +109,17 @@ plex_package_present() { return 1; }
 online_interactive() { return 0; }
 select_mode auto <<< 1 > "$work/menu-preview"; test "$SELECTED_MODE" = --upgrade
 grep -Fxq "MANAGE PLEXINSTALLER" "$work/menu-preview"
-grep -Eq "^  1\) Update[[:space:]]+Keep settings" "$work/menu-preview"
+grep -Eq "^  1\) Update / Repair[[:space:]]+Update components" "$work/menu-preview"
+! grep -q "4) Repair" "$work/menu-preview"
 grep -Eq "^  3\) Uninstall[[:space:]]+Remove Plex; keep local library data" "$work/menu-preview"
 select_mode auto <<< 2; test "$SELECTED_MODE" = --reconfigure
 select_mode auto <<< 3; test "$SELECTED_MODE" = --uninstall
-select_mode auto <<< 4; test "$SELECTED_MODE" = --repair
 installation_health() { return 4; }
-select_mode auto <<< $'1\n4'; test "$SELECTED_MODE" = --repair
-if select_mode --upgrade; then exit 1; fi
+select_mode auto <<< 1; test "$SELECTED_MODE" = --repair
+select_mode --upgrade; test "$SELECTED_MODE" = --repair
 installation_health() { return 5; }
 if select_mode --repair; then exit 1; fi
+if select_mode --upgrade; then exit 1; fi
 installation_health() { return 0; }
 rc=0
 select_mode auto <<< 0 || rc=$?
