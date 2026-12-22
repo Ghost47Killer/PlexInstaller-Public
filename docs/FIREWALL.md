@@ -2,7 +2,7 @@
 
 ## Optional host firewall
 
-The optional manager is included when you select it at the end of the one-time installation, after Plex and NAS setup. Choosing Yes opens the allowlist editor directly; no additional setup prompt is needed. Rules remain unchanged until you review and confirm the apply step. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
+The optional manager is included when you select it at the end of the one-time installation, after Plex and NAS setup. Choosing Yes starts the allowlist wizard directly. It detects the SSH client and actual server port when connected over SSH, and lists active interface IPs and their connected CIDRs. Approve Plex (TCP 32400) and SSH access separately for each suggested network; interface suggestions default to No. Add any additional IP/CIDR when prompted, then review or edit the file. No network is granted unrestricted access. Rules remain unchanged until you review and confirm the apply step. It manages only the dedicated Debian VM's local firewall, not router or hypervisor rules.
 
 ### Add, remove or change allowed IPs
 
@@ -17,18 +17,22 @@ PLEX_ALLOW=2001:db8:1::/64
 SSH_PORT=22
 SSH_ALLOW=198.51.100.25/32
 SSH_ALLOW=2001:db8:2::25/128
+
+# Optional additional specific ports (IP/CIDR followed by one port)
+ALLOW_TCP=192.0.2.10/32 443
+ALLOW_UDP=192.0.2.10/32 123
 ```
 
-IPv4 and IPv6 are supported. A single IP without a prefix is treated as a single host. Add another `PLEX_ALLOW=` or `SSH_ALLOW=` line for each device or subnet. To remove access, delete that line or start it with `#`. Keep only one `SSH_PORT=` line. Changes are not active until applied. Unrestricted /0 networks are rejected. If SSH is intentionally disabled, set `SSH_PORT=0`, remove SSH_ALLOW lines and perform setup from the VM console. The default file leaves addresses commented out; rules cannot be applied until configured. See [configuration example](../config/plex-firewall.conf.example).
+IPv4 and IPv6 are supported. A single IP without a prefix is treated as a single host. Add another `PLEX_ALLOW=` or `SSH_ALLOW=` line for each device or subnet. To remove access, delete that line or start it with `#`. Keep only one `SSH_PORT=` line. Optional `ALLOW_TCP=` and `ALLOW_UDP=` entries allow only the specified port for that source; repeat a line for each additional port. Do not add ports you do not need. Changes are not active until applied. Unrestricted /0 networks are rejected. If SSH is intentionally disabled, set `SSH_PORT=0`, remove SSH_ALLOW lines and perform setup from the VM console. The default file leaves addresses commented out; rules cannot be applied until configured. See [configuration example](../config/plex-firewall.conf.example).
 
 ### Edit and apply (copy-ready)
 
-To finish configuration later or change existing rules, run `sudo plex-firewall configure` to open the file editor and then review/apply. Alternatively, run this every time you want to add, remove or change an allowed IP:
+To finish configuration later or change existing rules, run `sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall configure` to detect the current SSH client and interface networks, edit the allowlist, then review/apply. Passing this variable through sudo preserves the SSH client information. Alternatively, run this every time you want to add, remove or change an allowed IP:
 
 ```bash
 sudo nano /etc/plex-firewall.conf &&
-sudo plex-firewall preview &&
-sudo plex-firewall apply
+sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall preview &&
+sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" plex-firewall apply
 ```
 
 In Nano, save with Ctrl+O, Enter, then exit with Ctrl+X. Review the preview and answer the apply prompt. Apply validates the rules and starts a two-minute rollback timer. Keep the existing connection open and test a **new SSH connection** and Plex access before typing `KEEP`. If you do not confirm, the previous rules are restored.
@@ -47,6 +51,27 @@ sudo plex-firewall disable
 
 Disable removes only the managed rules and keeps your allowlist file. Reapply with the same edit-and-apply procedure.
 
-The inbound policy allows loopback, established connections, essential ICMP/DHCP, TCP 32400 from the Plex allowlist, and the configured SSH port only from its management allowlist. Other inbound traffic is dropped, including optional DLNA and discovery ports. Outbound traffic (NAS SMB, DNS, Plex and APT) is unchanged. [Plex port documentation](https://support.plex.tv/articles/201543147-what-network-ports-do-i-need-to-allow-through-my-firewall/). Existing nftables/legacy firewall rules or active/enabled firewall services cause the manager to refuse changes. Always test from a VM console or with a reliable Proxmox console available.
+The inbound policy allows loopback, established connections, essential ICMP/DHCP, TCP 32400 from the Plex allowlist, and the configured SSH port only from its management allowlist. Other inbound traffic is dropped unless explicitly permitted by an additional source-specific TCP/UDP rule, including optional DLNA and discovery ports. Outbound traffic (NAS SMB, DNS, Plex and APT) is unchanged. [Plex port documentation](https://support.plex.tv/articles/201543147-what-network-ports-do-i-need-to-allow-through-my-firewall/). Existing nftables/legacy firewall rules or active/enabled firewall services cause the manager to refuse changes. Always test from a VM console or with a reliable Proxmox console available.
+
+## Required and optional traffic
+
+The firewall filters **incoming connections only**. Replies to connections initiated by the VM are accepted. No inbound SMB, DNS, HTTP or HTTPS server port is opened for client operations or updates.
+
+| Direction | Protocol/port | Purpose |
+| --- | --- | --- |
+| Inbound | TCP 32400 | Plex web and streaming, from approved clients only. |
+| Inbound | TCP SSH_PORT | Remote administration, from approved management IPs only. |
+| Inbound | UDP 67 → 68; UDP 547 → 546 from IPv6 link-local | DHCP and DHCPv6 client replies. |
+| Inbound | ICMP / ICMPv6 | Network diagnostics, path MTU, IPv6 neighbor/router discovery. |
+| Outbound | TCP 445 | SMB/CIFS connection to NAS (legacy SMB may use TCP 139). |
+| Outbound | TCP 80/443 | Debian and Plex APT updates, downloads, authentication and metadata. |
+| Outbound | UDP/TCP 53 | DNS resolution. |
+| Outbound | UDP 123 | NTP/time synchronization if configured. |
+
+The Proxmox console and standard QEMU Guest Agent communicate through the hypervisor or a virtio-serial device. No Proxmox management ports are required inside the guest. The guest firewall does not modify the Proxmox host firewall.
+
+Optional Plex services are **not opened automatically**: UDP 32410/32412/32413/32414 for local GDM discovery, UDP 1900 and TCP 32469 for DLNA, UDP 5353 for older Bonjour/Avahi discovery, and TCP 8324 for Plex Companion on Roku. Add only the needed ports for trusted LAN sources using the explicit TCP/UDP entries above. Never forward these optional ports publicly.
+
+References: [Plex firewall ports](https://support.plex.tv/articles/201543147-what-network-ports-do-i-need-to-allow-through-my-firewall/), [Debian APT](https://www.debian.org/doc/manuals/debian-reference/ch02.en.html), [CIFS client](https://manpages.debian.org/bookworm/cifs-utils/mount.cifs.8.en.html), [QEMU Guest Agent](https://manpages.debian.org/testing/qemu-guest-agent/qemu-ga.8.en.html).
 
 [Back to documentation home](../README.md)
