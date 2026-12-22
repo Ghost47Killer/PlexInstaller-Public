@@ -9,7 +9,7 @@ if [[ "${1:-}" != worker ]]; then
     trap 'rm -rf "$root"' EXIT
     bash "$script" --help | grep -q -- --upgrade
     bash -n "$script"
-    for scenario in fresh upgrade rollback fresh-rollback package-failure uninstall uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure; do
+    for scenario in fresh upgrade rollback fresh-rollback package-failure uninstall uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
@@ -43,6 +43,48 @@ if [[ "${1:-}" != worker ]]; then
                 grep -qx 'active=1' "$fixture/state/plex-nas.timer"
                 grep -qx 'enabled=enabled' "$fixture/state/plex-nas.timer"
                 test ! -e "$fixture/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf"
+                ;;
+            health-good)
+                test "$rc" = 0
+                test ! -e "$fixture/apt-called"
+                cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
+                ;;
+            repair-missing|repair-payload)
+                test "$rc" = 0
+                cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
+                test -x "$fixture/usr/local/sbin/plex-nas"
+                test -f "$fixture/etc/systemd/system/plex-nas.service"
+                test -f "$fixture/etc/systemd/system/plex-nas.timer"
+                test -f "$fixture/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf"
+                test -x "$fixture/usr/lib/plexmediaserver/Plex Media Server"
+                test -f "$fixture/package-installed"
+                test -f "$fixture/package-guard-checked"
+                test ! -e "$fixture/run/systemd/system/plexmediaserver.service.d/00-plexinstaller-install-guard.conf"
+                test ! -e "$fixture/dependency-missing"
+                test -f "$fixture/var/lib/plexmediaserver/library"
+                grep -qx 'active=0' "$fixture/state/plexmediaserver.service"
+                grep -qx 'active=0' "$fixture/state/plex-nas.timer"
+                ;;
+            repair-enabled)
+                test "$rc" = 0
+                cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
+                test -f "$fixture/package-installed"
+                grep -qx 'active=1' "$fixture/state/plex-nas.timer"
+                grep -qx 'enabled=enabled' "$fixture/state/plex-nas.timer"
+                grep -qx 'active=0' "$fixture/state/plexmediaserver.service"
+                ;;
+            repair-rollback)
+                test "$rc" != 0
+                cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
+                test ! -e "$fixture/usr/local/sbin/plex-nas"
+                test ! -e "$fixture/etc/systemd/system/plex-nas.timer"
+                test ! -e "$fixture/mnt/Plex"
+                test -f "$fixture/var/lib/plexmediaserver/library"
+                ;;
+            repair-unknown|repair-no-config)
+                test "$rc" = 5
+                test ! -e "$fixture/apt-called"
+                test -f "$fixture/var/lib/plexmediaserver/library"
                 ;;
             uninstall)
                 test "$rc" = 0
@@ -108,6 +150,8 @@ case "$scenario" in
         write_state plexmediaserver.service 1 disabled
         ;;
     uninstall*) MODE=uninstall;;
+    repair*) MODE=repair;;
+    health-good) MODE=health;;
     *) MODE=install;;
 esac
 # All externally consequential commands are mocked; files are rooted at BASE.
@@ -132,6 +176,8 @@ systemctl() {
     esac
 }
 package_installed() { [[ -f "$BASE/package-installed" ]]; }
+dependency_present() { [[ "$1" != cifs-utils || ! -e "$BASE/dependency-missing" ]]; }
+dependency_healthy() { dependency_present "$1"; }
 apt-get() {
     touch "$BASE/apt-called"
     if [[ "$*" == '-s -o APT::Get::AutomaticRemove=false remove plexmediaserver' ]]; then
@@ -142,7 +188,9 @@ apt-get() {
         if [[ "$scenario" == uninstall-apt-failure ]]; then return 100; fi
         touch "$BASE/apt-removed"
         rm -f "$BASE/package-installed"
-    elif [[ "$*" == 'install -y plexmediaserver' ]]; then
+    elif [[ "$*" == 'install -y cifs-utils' ]]; then
+        rm -f "$BASE/dependency-missing"
+    elif [[ "$*" == 'install -y plexmediaserver' || "$*" == 'install -y --reinstall plexmediaserver' ]]; then
         # Reproduce the real vendor pre-install validation: a complete override
         # or mask at /etc/systemd/system/plexmediaserver.service is rejected.
         [[ ! -e "$BASE/etc/systemd/system/plexmediaserver.service" && ! -L "$BASE/etc/systemd/system/plexmediaserver.service" ]] || return 100
@@ -152,6 +200,9 @@ apt-get() {
         touch "$BASE/package-guard-checked"
         [[ "$scenario" != package-failure ]] || return 100
         touch "$BASE/package-installed"
+        mkdir -p "$BASE/usr/lib/plexmediaserver" "$BASE/usr/lib/systemd/system"
+        touch "$BASE/usr/lib/plexmediaserver/Plex Media Server" "$BASE/usr/lib/systemd/system/plexmediaserver.service"
+        chmod 755 "$BASE/usr/lib/plexmediaserver/Plex Media Server"
         # Mimic the vendor asking systemd to enable/start the service, with the
         # unsatisfied condition preventing launch while the install is incomplete.
         write_state plexmediaserver.service 0 enabled
@@ -176,6 +227,11 @@ timeout() {
     [[ "$*" == '-k 5 30 umount /mnt/Plex' ]] || return 1
     [[ "$scenario" != uninstall-busy ]] || return 1
     rm -f "$BASE/mounted"
+}
+find() {
+    # Simulate root traversal of the intentionally mode-000 empty mount directory.
+    if [[ "$1" == "$BASE/mnt/Plex" && "$(command stat -c %a "$1" 2>/dev/null)" == 0 ]]; then return 0; fi
+    command find "$@"
 }
 stat() {
     if [[ "$*" == "-c %u $BASE"* ]]; then echo 0
@@ -209,6 +265,45 @@ if [[ "$scenario" == uninstall* ]]; then
     write_state plexmediaserver.service 1 disabled
     verify_managed_ownership
     uninstall_managed
+elif [[ "$scenario" == repair* || "$scenario" == health-good ]]; then
+    mkdir -p "$BASE/etc/systemd/system/plexmediaserver.service.d" "$BASE/etc/apt/sources.list.d" "$BASE/etc/apt/keyrings" "$BASE/var/lib/plexmediaserver"
+    install -m 600 "$STAGE/config" "$BASE$CONF"
+    if [[ "$scenario" == repair-enabled ]]; then
+        sed -i 's/^ENABLED=no/ENABLED=yes/;s/^NAS_IP=$/NAS_IP=fixture.invalid/;s/^NAS_SHARE=$/NAS_SHARE=media/;s/^NAS_USER=$/NAS_USER=fixture/' "$BASE$CONF"
+    fi
+    cp "$BASE$CONF" "$BASE/original-config"
+    : > "$BASE/etc/fstab"
+    touch "$BASE/var/lib/plexmediaserver/library"
+    if [[ "$scenario" == health-good || "$scenario" == repair-payload ]]; then
+        install -m 755 "$STAGE/manager" "$BASE$MANAGER"
+        install -m 644 "$STAGE/service" "$BASE/etc/systemd/system/plex-nas.service"
+        install -m 644 "$STAGE/timer" "$BASE/etc/systemd/system/plex-nas.timer"
+        install -m 644 "$STAGE/dropin" "$BASE/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf"
+        mkdir -p "$BASE/mnt/Plex" "$BASE/usr/lib/plexmediaserver" "$BASE/usr/lib/systemd/system"
+        touch "$BASE/package-installed" "$BASE/usr/lib/systemd/system/plexmediaserver.service"
+        printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' > "$BASE/etc/apt/sources.list.d/plex.list"
+        touch "$BASE/etc/apt/keyrings/plexmediaserver.v2.gpg"
+        if [[ "$scenario" == health-good ]]; then
+            touch "$BASE/usr/lib/plexmediaserver/Plex Media Server"
+            chmod 755 "$BASE/usr/lib/plexmediaserver/Plex Media Server"
+        fi
+    else
+        touch "$BASE/dependency-missing"
+    fi
+    if [[ "$scenario" == repair-unknown ]]; then printf 'unrelated program\n' > "$BASE$MANAGER"; fi
+    if [[ "$scenario" == repair-no-config ]]; then rm -f "$BASE$CONF"; fi
+    health_rc=0
+    health_check || health_rc=$?
+    if [[ "$scenario" == health-good ]]; then
+        exit "$health_rc"
+    fi
+    (( health_rc == 0 || health_rc == 4 )) || exit "$health_rc"
+    test "$health_rc" = 4
+    backup_state
+    TRANSACTION=1
+    apply_managed
+    COMMITTED=1
+    health_check
 else
     backup_state
     TRANSACTION=1
