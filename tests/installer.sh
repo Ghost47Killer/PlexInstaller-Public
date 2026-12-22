@@ -87,7 +87,7 @@ PY
     )
     echo "PASS: local Plex data deletion requires explicit second confirmation; default keeps data"
 
-    for scenario in fresh upgrade upgrade-removals upgrade-removals-blocked upgrade-protect-plex upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
+    for scenario in fresh upgrade upgrade-removals upgrade-removals-unattended upgrade-protect-plex upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
@@ -106,18 +106,18 @@ PY
                 test ! -e "$fixture/etc/systemd/system/plexmediaserver.service"
                 grep -qx 'active=0' "$fixture/state/plexmediaserver.service"
                 ;;
-            upgrade|upgrade-removals)
+            upgrade|upgrade-removals|upgrade-removals-unattended)
                 test "$rc" = 0
                 cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
                 grep -qx 'VERSION=1.5' "$fixture/usr/local/sbin/plex-nas"
                 test -e "$fixture/apt-called"
                 test -e "$fixture/apt-upgraded"
                 grep -Fq '[UPDATED] plexmediaserver (1.0 -> 2.0)' "$fixture/change-report"
-                if [[ "$scenario" == upgrade-removals ]]; then grep -Fq '[REMOVED] obsolete-package (1.0)' "$fixture/change-report"; fi
+                if [[ "$scenario" == upgrade-removals* ]]; then grep -Fq '[REMOVED] obsolete-package (1.0)' "$fixture/change-report"; fi
                 grep -qx 'active=1' "$fixture/state/plexmediaserver.service"
                 grep -qx 'active=1' "$fixture/state/plex-nas.timer"
                 ;;
-            rollback|upgrade-removals-blocked|upgrade-protect-plex|upgrade-apt-failure|upgrade-refresh-failure)
+            rollback|upgrade-protect-plex|upgrade-apt-failure|upgrade-refresh-failure)
                 test "$rc" != 0
                 cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
                 grep -qx 'old manager' "$fixture/usr/local/sbin/plex-nas"
@@ -276,12 +276,11 @@ dpkg-query() {
     [[ ! -f "$BASE/apt-upgraded" ]] || version=2.0
     if [[ "$*" == *'${binary:Package}'* ]]; then
         printf '%s\t%s\tinstalled\n' plexmediaserver "$version" curl "$version"
-        if [[ "$scenario" == upgrade-removals && ! -f "$BASE/apt-upgraded" ]]; then printf 'obsolete-package\t1.0\tinstalled\n'; fi
+        if [[ "$scenario" == upgrade-removals* && ! -f "$BASE/apt-upgraded" ]]; then printf 'obsolete-package\t1.0\tinstalled\n'; fi
     elif [[ "${*: -1}" == plexmediaserver ]]; then printf '%s' "$version"
     else return 1; fi
 }
 apt-cache() { if [[ "$MODE" == install && ! -f "$BASE/apt-upgraded" ]]; then printf '  Installed: 1.0\n  Candidate: 1.0\n'; else printf '  Installed: 2.0\n  Candidate: 2.0\n'; fi; }
-guest_upgrade_interactive() { [[ "$scenario" == upgrade-removals ]]; }
 apt-get() {
     touch "$BASE/apt-called"
     if [[ "$*" == 'update --error-on=any' && "$scenario" == upgrade-refresh-failure ]]; then
@@ -289,14 +288,12 @@ apt-get() {
     elif [[ "$*" == '-s dist-upgrade' ]]; then
         printf 'Inst plexmediaserver [1.0] (2.0)\n'
         case "$scenario" in
-            upgrade-removals|upgrade-removals-blocked) printf 'Remv obsolete-package [1.0]\n';;
+            upgrade-removals|upgrade-removals-unattended) printf 'Remv obsolete-package [1.0]\n';;
             upgrade-protect-plex) printf 'Remv plexmediaserver [1.0]\n';;
         esac
     elif [[ "${*: -1}" == dist-upgrade ]]; then
         [[ -f "$BASE$INSTALL_GUARD" ]] || return 102
-        if [[ "$scenario" == upgrade-removals ]]; then
-            [[ "$*" != *--no-remove* && "$*" != *' -y '* ]] || return 103
-        else [[ "$*" == *--no-remove* ]] || return 103; fi
+        [[ "$*" == '-y -o Dpkg::Options::=--force-confold dist-upgrade' ]] || return 103
         [[ "$scenario" != upgrade-apt-failure ]] || return 100
         touch "$BASE/apt-upgraded"
     elif [[ "$*" == '-s -o APT::Get::AutomaticRemove=false remove plexmediaserver' ]]; then
