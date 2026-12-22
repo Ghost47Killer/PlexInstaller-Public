@@ -12,7 +12,7 @@ status_label() {
             UPDATED) color=36;;
             UNCHANGED|INFO|OFF) color=37;;
             PRESERVED) color=94;;
-            REPAIR) color=33;;
+            REPAIR|REMOVED) color=33;;
             REVIEW|FAIL|ERROR) color=31;;
         esac
     fi
@@ -56,11 +56,11 @@ usage() {
 PlexInstaller v1.5
   bash install.sh [--install | --upgrade | --repair | --health | --reconfigure | --uninstall] [--no-configure]
   --install       Initial installation (no older version required).
-  --upgrade       Upgrade existing managed setup; no APT or NAS wizard.
+  --upgrade       Update Debian, Plex and managed files; no NAS wizard.
   --health        Read-only installation component check.
-  --repair        Restore missing dependencies and managed files; keep settings.
+  --repair        Restore missing dependencies/files and update packages; keep settings.
   --reconfigure   Reconfigure existing NAS settings without reinstalling.
-  --uninstall     Remove Plex and managed NAS services after confirmation; retain library.
+  --uninstall     Remove Plex and managed NAS services; optionally erase local Plex data.
   --no-configure  Install with storage disabled or skip NAS reconfiguration.
 No option automatically selects upgrade if both managed files exist.
 USAGE
@@ -317,9 +317,25 @@ health_check() {
     printf '\nCore status: OK. Installed components are present.\n'
 }
 
+# The transient condition prevents a vendor package upgrade from starting
+# Plex before its managed storage gate is ready; a full service mask is not supported.
+ensure_plex_startup_guard() {
+    if (( GUARD_CREATED )); then return 0; fi
+    if [[ -e "$BASE/etc/systemd/system/plexmediaserver.service" || -L "$BASE/etc/systemd/system/plexmediaserver.service" ]]; then
+        fail "Plex does not support a complete service override. Review it before installing."; return 1
+    fi
+    if [[ -e "$BASE$INSTALL_GUARD" || -L "$BASE$INSTALL_GUARD" ]]; then
+        fail "A previous Plex installation startup guard remains."; return 1
+    fi
+    printf '[Unit]\nConditionPathExists=%s/allow-plex-start\n' "$STAGE" > "$STAGE/install-guard"
+    publish_file "$STAGE/install-guard" "$INSTALL_GUARD" 644
+    GUARD_CREATED=1
+    systemctl daemon-reload
+}
+
 install_dependencies() {
     export DEBIAN_FRONTEND=noninteractive
-    # Never remove unrelated sources and never implicitly upgrade existing Plex.
+    # Never remove unrelated sources; package upgrades run separately.
     local file
     for file in "$BASE"/etc/apt/sources.list.d/plex*; do
         [[ ! -e "$file" || "$file" == "$BASE/etc/apt/sources.list.d/plex.list" ]] || { fail "Another Plex APT source exists: $file"; return 1; }
@@ -337,12 +353,12 @@ install_dependencies() {
             elif ! dependency_healthy "$pkg"; then damaged+=("$pkg"); fi
         done
         if (( ${#missing[@]} || ${#damaged[@]} )); then
-            apt-get update
+            apt-get update --error-on=any
             if (( ${#missing[@]} )); then apt-get install -y "${missing[@]}"; REPAIRED_PACKAGES=("${missing[@]}"); fi
             if (( ${#damaged[@]} )); then apt-get install -y --reinstall "${damaged[@]}"; REINSTALLED_PACKAGES=("${damaged[@]}"); fi
         fi
     else
-        apt-get update
+        apt-get update --error-on=any
         apt-get install -y ca-certificates curl gnupg cifs-utils smbclient netcat-openbsd nano util-linux iproute2
     fi
     # Verify exactly one primary key, not merely the first key in a bundle.
@@ -352,22 +368,13 @@ install_dependencies() {
     publish_file "$STAGE/plex.gpg" /etc/apt/keyrings/plexmediaserver.v2.gpg 644
     printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' > "$STAGE/plex.list"
     publish_file "$STAGE/plex.list" /etc/apt/sources.list.d/plex.list 644
-    apt-get update
+    apt-get update --error-on=any
     if ! package_installed || { [[ "$MODE" == repair ]] && ! plex_payload_present; }; then
         # Plex's pre-install script rejects /etc/systemd/system/plexmediaserver.service,
         # including the symlink created by a mask. Use a transient *condition* drop-in
         # instead: systemd skips activation without reporting a failed start job.
         # Keep the guard until our permanent storage check has been installed.
-        if [[ -e "$BASE/etc/systemd/system/plexmediaserver.service" || -L "$BASE/etc/systemd/system/plexmediaserver.service" ]]; then
-            fail "Plex does not support a complete service override. Review it before installing."; return 1
-        fi
-        if [[ -e "$BASE$INSTALL_GUARD" || -L "$BASE$INSTALL_GUARD" ]]; then
-            fail "A previous Plex installation startup guard remains."; return 1
-        fi
-        printf '[Unit]\nConditionPathExists=%s/allow-plex-start\n' "$STAGE" > "$STAGE/install-guard"
-        publish_file "$STAGE/install-guard" "$INSTALL_GUARD" 644
-        GUARD_CREATED=1
-        systemctl daemon-reload
+        ensure_plex_startup_guard
         if package_installed; then apt-get install -y --reinstall plexmediaserver; PLEX_PACKAGE_ACTION=reinstalled
         else apt-get install -y plexmediaserver; PLEX_PACKAGE_ACTION=restored; fi
         if systemctl is-active --quiet plexmediaserver.service; then
@@ -376,6 +383,7 @@ install_dependencies() {
         fi
     fi
     package_installed || { fail "Plex package installation did not complete."; return 1; }
+    if [[ "$MODE" == install ]]; then report_plex_package_version; fi
     id plex >/dev/null
     if [[ "$MODE" == repair ]]; then
         plex_payload_present || { fail "Plex package payload is still missing."; return 1; }
@@ -1608,6 +1616,99 @@ PLEX
     bash -n "$STAGE/manager"
 }
 
+# APT owns dependency resolution. The installer never forces held, unauthenticated,
+# essential-package or downgrade operations. On a terminal APT shows its own plan
+# and asks for approval; in unattended mode removals require an interactive rerun.
+guest_upgrade_interactive() { [[ -t 0 && -t 1 ]]; }
+snapshot_packages() {
+    LC_ALL=C dpkg-query -W -f='${binary:Package}\t${Version}\t${db:Status-Status}\n' |
+        awk -F '\t' '$3=="installed" {print $1 "\t" $2}' | LC_ALL=C sort
+}
+upgrade_guest_packages() {
+    local plan
+    # Use the exact signed public repository already validated/repaired by the
+    # installation health check, never a cached index after a refresh error.
+    if ! safe_owned_file /etc/apt/sources.list.d/plex.list ||
+       [[ "$(cat "$BASE/etc/apt/sources.list.d/plex.list")" != 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' ]] ||
+       ! safe_owned_file /etc/apt/keyrings/plexmediaserver.v2.gpg ||
+       ! verify_plex_key "$BASE/etc/apt/keyrings/plexmediaserver.v2.gpg"; then
+        fail "Official Plex repository or signing key is not valid; repair before package updates."; return 1
+    fi
+    printf '\n%s\n%s\n' 'DEBIAN AND PLEX PACKAGE UPDATES' '=================================================='
+    echo "Updating packages inside this Debian guest. APT may install or remove dependencies."
+    echo "Package upgrades cannot be automatically rolled back. No automatic reboot."
+    apt-get update --error-on=any
+    snapshot_packages > "$STAGE/packages-before"
+    plan=$(LC_ALL=C apt-get -s dist-upgrade) || return 1
+    # Do not let an upgrade turn this appliance into an uninstalled Plex server
+    # or remove the SSH server carrying the current management session.
+    if grep -Eq '^(Remv|Purg) plexmediaserver(:[^[:space:]]+)?([[:space:]]|$)' <<< "$plan" ||
+       { [[ -n "${SSH_CONNECTION:-}" ]] && grep -Eq '^(Remv|Purg) openssh-server(:[^[:space:]]+)?([[:space:]]|$)' <<< "$plan"; }; then
+        printf '%s\n' "$plan"
+        fail "APT would remove Plex or the active SSH server. Review package conflicts before updating."; return 1
+    fi
+    if guest_upgrade_interactive; then
+        # APT's own prompt displays the final calculated transaction, including removals.
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get -o Dpkg::Options::=--force-confold dist-upgrade </dev/tty
+    else
+        if grep -Eq '^(Remv|Purg) ' <<< "$plan"; then
+            printf '%s\n' "$plan"
+            fail "Package removals require an interactive Update / Repair so you can review APT's plan."; return 1
+        fi
+        DEBIAN_FRONTEND=noninteractive apt-get -y --no-remove -o Dpkg::Options::=--force-confold dist-upgrade
+    fi
+    snapshot_packages > "$STAGE/packages-after"
+    package_installed && plex_payload_present || { fail "Plex is missing after the package upgrade."; return 1; }
+    local pkg
+    for pkg in "${REQUIRED_PACKAGES[@]}"; do
+        dependency_healthy "$pkg" || { fail "Required dependency missing after upgrade: $pkg"; return 1; }
+    done
+    if systemctl is-active --quiet plexmediaserver.service; then
+        systemctl stop plexmediaserver.service
+        fail "Plex started despite the update guard; update stopped."; return 1
+    fi
+    report_plex_package_version
+}
+report_plex_package_version() {
+    local installed candidate
+    installed=$(LC_ALL=C dpkg-query -W -f='${Version}' plexmediaserver)
+    candidate=$(LC_ALL=C apt-cache policy plexmediaserver | awk '$1=="Candidate:" {print $2;exit}')
+    PLEX_INSTALLED_VERSION="$installed"
+    PLEX_CANDIDATE_VERSION="$candidate"
+    if [[ -z "$candidate" || "$candidate" == '(none)' ]]; then
+        status_line REVIEW ' APT has no Plex package candidate. Review the repository.'
+    elif [[ "$installed" == "$candidate" ]]; then
+        status_line OK " Plex is at the current APT candidate: $installed"
+    else
+        status_line REVIEW " Plex installed: $installed; APT candidate: $candidate. Check held packages or package policy."
+    fi
+}
+report_package_changes() {
+    [[ -f "$STAGE/packages-before" && -f "$STAGE/packages-after" ]] || return 0
+    printf '\n%s\n%s\n' 'DEBIAN AND PLEX PACKAGE CHANGE REPORT' '--------------------------------------------------'
+    local status detail changes=0
+    while IFS=$'\t' read -r status detail; do
+        status_line "$status" " $detail"
+        changes=$((changes+1))
+    done < <(awk -F '\t' '
+        FILENAME==ARGV[1] {old[$1]=$2;next}
+        FILENAME==ARGV[2] {new[$1]=$2;next}
+        END {
+            for (p in old) {
+                if (!(p in new)) printf "REMOVED\t%s (%s)\n",p,old[p]
+                else if (old[p]!=new[p]) printf "UPDATED\t%s (%s -> %s)\n",p,old[p],new[p]
+            }
+            for (p in new) if (!(p in old)) printf "CREATED\t%s (%s)\n",p,new[p]
+        }' "$STAGE/packages-before" "$STAGE/packages-after" | LC_ALL=C sort -t $'\t' -k2,2)
+    if (( changes == 0 )); then status_line UNCHANGED ' All installed package versions'; fi
+    if [[ -f "$BASE/run/reboot-required" ]]; then
+        status_line REPAIR ' Debian requests a reboot. Reboot manually when convenient.'
+    else
+        status_line INFO ' No reboot requested by package hooks.'
+    fi
+}
+
 apply_managed() {
     # Stop timer before recovery job to prevent a new invocation.
     local unit mount_contents
@@ -1644,6 +1745,13 @@ apply_managed() {
     bash "$BASE$MANAGER" validate-config
     # Ensure systemd can load the new definitions, without starting recovery.
     systemd-analyze verify "$BASE/etc/systemd/system/plex-nas.service" "$BASE/etc/systemd/system/plex-nas.timer"
+    if [[ "$MODE" == upgrade || "$MODE" == repair ]]; then
+        ensure_plex_startup_guard
+        upgrade_guest_packages
+        systemctl daemon-reload
+        systemctl disable plexmediaserver.service
+        systemd-analyze verify "$BASE/etc/systemd/system/plex-nas.service" "$BASE/etc/systemd/system/plex-nas.timer"
+    fi
     if (( GUARD_CREATED )); then
         # The permanent ExecStartPre gate and disabled NAS configuration are now
         # present. Remove only the transient drop-in created by this transaction.
@@ -1695,7 +1803,7 @@ verify_managed_ownership() {
 # whitespace and the bracketed-paste markers some SSH clients supply.
 confirm_uninstall() {
     local answer=
-    while IFS= read -r -p 'Type UNINSTALL to proceed, or CANCEL to exit: ' answer; do
+    while IFS= read -e -r -p 'Type UNINSTALL to proceed, or CANCEL to exit: ' answer; do
         answer="${answer#$'\e[200~'}"
         answer="${answer%$'\r'}"
         answer="${answer%$'\e[201~'}"
@@ -1713,8 +1821,80 @@ confirm_uninstall() {
     return 3
 }
 
+# Plex's documented default Debian data directory contains local server identity,
+# account settings, database and metadata. Never traverse custom paths or mounts.
+PLEX_DATA_PATH='/var/lib/plexmediaserver/Library/Application Support/Plex Media Server'
+REMOVE_PLEX_DATA=0
+
+confirm_plex_data_reset() {
+    local answer=
+    echo "Optional clean reinstall: remove local Plex server settings, identity, library database and metadata."
+    echo "This is permanent. Media on the NAS is not part of this directory."
+    echo "Default: keep local Plex data."
+    while read -r -p 'Delete all local Plex server settings and data? [y/N] ' answer; do
+        case "${answer,,}" in
+            ''|n|no) return 1;;
+            y|yes) break;;
+            *) echo "Please enter Y or N.";;
+        esac
+    done
+    [[ "${answer,,}" == y || "${answer,,}" == yes ]] || return 1
+    while IFS= read -e -r -p 'Type DELETE to permanently erase local data, or CANCEL to keep it: ' answer; do
+        answer="${answer#$'\e[200~'}"; answer="${answer%$'\r'}"; answer="${answer%$'\e[201~'}"
+        if [[ "${answer,,}" =~ ^[[:space:]]*delete[[:space:]]*$ ]]; then return 0; fi
+        if [[ "${answer,,}" =~ ^[[:space:]]*(cancel|no|n|0)[[:space:]]*$ ]]; then return 1; fi
+        echo "Confirmation not recognized. Type delete or cancel."
+    done
+    return 1
+}
+
+plex_mountinfo() { cat /proc/self/mountinfo; }
+safe_plex_data_reset() {
+    local data="$BASE$PLEX_DATA_PATH" path fstype mounted escaped environment
+    for path in /var /var/lib /var/lib/plexmediaserver /var/lib/plexmediaserver/Library '/var/lib/plexmediaserver/Library/Application Support' "$PLEX_DATA_PATH"; do
+        [[ ! -L "$BASE$path" && ( ! -e "$BASE$path" || -d "$BASE$path" ) ]] ||
+            { fail "Unexpected or symlinked Plex data path; refusing to delete it."; return 1; }
+    done
+    # A custom service path must be reviewed manually; never follow it.
+    environment=$(systemctl show --property=Environment --value plexmediaserver.service 2>/dev/null || true)
+    if [[ "$environment" == *PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=* &&
+          "$environment " != *'PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support '* &&
+          "$environment" != *'"PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support"'* ]]; then
+        fail "A custom Plex application-support path is configured; review before deleting local data."; return 1
+    fi
+    [[ -d "$data" ]] || return 0
+    fstype=$(findmnt -n -T "$data" -o FSTYPE) || { fail "Could not verify the Plex data filesystem."; return 1; }
+    case "$fstype" in ext2|ext3|ext4|xfs|btrfs|zfs|f2fs|overlay) ;;
+        *) fail "Plex data is not on a recognized local filesystem ($fstype); no data deleted."; return 1;;
+    esac
+    # /proc/self/mountinfo encodes spaces and backslashes. Refuse mounts at or
+    # below the data directory, including same-filesystem bind mounts.
+    escaped="${data//\\/\\134}"; escaped="${escaped// /\\040}"
+    escaped="${escaped//$'\t'/\\011}"; escaped="${escaped//$'\n'/\\012}"
+    local mounts
+    mounts=$(plex_mountinfo) || { fail "Could not inspect mount table; no data deleted."; return 1; }
+    while IFS=' ' read -r _ _ _ _ mounted _; do
+        if [[ "$mounted" == "$escaped" || "$mounted" == "$escaped/"* ]]; then
+            fail "A filesystem is mounted at or inside Plex data; refusing to delete it."; return 1
+        fi
+    done <<< "$mounts"
+}
+erase_local_plex_data() {
+    safe_plex_data_reset || return 1
+    if systemctl is-active --quiet plexmediaserver.service; then
+        fail "Plex is still running; no data deleted."; return 1
+    fi
+    local data="$BASE$PLEX_DATA_PATH"
+    if [[ ! -d "$data" ]]; then status_line UNCHANGED ' No default local Plex data directory exists.'; return 0; fi
+    rm -rf --one-file-system -- "$data" || { fail "Could not fully remove local Plex data; review the path."; return 1; }
+    [[ ! -e "$data" && ! -L "$data" ]] || { fail "Local Plex data remains; review manually."; return 1; }
+    status_line REMOVED ' Local Plex server settings, identity, library database and metadata.'
+    status_line PRESERVED ' Remote NAS media.'
+}
+
 uninstall_managed() {
-    local unit expected= actual plan path source_file key_file ref_rc=0
+    local unit expected= actual plan path source_file key_file ref_rc=0 data_rc=0
+    if (( REMOVE_PLEX_DATA )); then safe_plex_data_reset || return 1; fi
     # No automatic removal of an unrelated or manually maintained mount.
     if awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; then
         fail "A manual fstab entry exists for /mnt/Plex. Review before uninstall."; return 1
@@ -1749,6 +1929,13 @@ uninstall_managed() {
             fail "Plex removal did not complete. Services remain stopped; managed files and backup retained. Retry after reviewing APT."; return 1
         fi
     fi
+    if (( REMOVE_PLEX_DATA )); then
+        # Only after package removal has completed and the previous mount was disconnected.
+        erase_local_plex_data || data_rc=$?
+        if (( data_rc != 0 )); then
+            fail "Plex package removed, but local data reset was not completed. Managed settings retained; review and retry."; return "$data_rc"
+        fi
+    fi
     for path in /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf /etc/systemd/system/plex-nas.timer /etc/systemd/system/plex-nas.service "$MANAGER" "$CONF" /run/plex-nas/state; do
         rm -f -- "$BASE$path"
     done
@@ -1763,9 +1950,13 @@ uninstall_managed() {
         fi
     fi
     systemctl daemon-reload
-    # Never delete the library, NAS files, mount contents or shared dependencies.
+    # Normal uninstall preserves local library data; explicit reset only removes the verified default metadata directory.
     echo "Plex and the NAS manager were removed without purging. Managed configuration backup: $BACKUP"
-    echo "Plex library data and NAS media were not deliberately deleted; shared dependencies were retained."
+    if (( REMOVE_PLEX_DATA )); then
+        echo "Local Plex data reset complete. NAS media and shared dependencies retained."
+    else
+        echo "Plex library data and NAS media were not deliberately deleted; shared dependencies were retained."
+    fi
 }
 
 report_file_change() {
@@ -1786,11 +1977,15 @@ report_managed_changes() {
     case "$PLEX_PACKAGE_ACTION" in
         restored) status_line RESTORED ' Plex Media Server package';;
         reinstalled) status_line RESTORED ' Plex Media Server package files (reinstalled)';;
-        *) status_line UNCHANGED ' Plex Media Server package';;
+        *)
+            if [[ -f "$STAGE/packages-before" && -f "$STAGE/packages-after" ]] &&
+               [[ "$(awk -F '\t' '$1 ~ /^plexmediaserver(:|$)/{print $2;exit}' "$STAGE/packages-before")" != "$(awk -F '\t' '$1 ~ /^plexmediaserver(:|$)/{print $2;exit}' "$STAGE/packages-after")" ]]; then
+                status_line UPDATED " Plex Media Server package ($PLEX_INSTALLED_VERSION)"
+            else status_line UNCHANGED ' Plex Media Server package'; fi;;
     esac
     for pkg in "${REPAIRED_PACKAGES[@]}"; do status_line RESTORED " Dependency: $pkg"; done
     for pkg in "${REINSTALLED_PACKAGES[@]}"; do status_line RESTORED " Dependency files: $pkg (reinstalled)"; done
-    if (( ${#REPAIRED_PACKAGES[@]} == 0 && ${#REINSTALLED_PACKAGES[@]} == 0 )); then status_line UNCHANGED ' Required Debian dependencies'; fi
+    if (( ${#REPAIRED_PACKAGES[@]} == 0 && ${#REINSTALLED_PACKAGES[@]} == 0 )); then status_line OK ' Required Debian dependencies; no missing or damaged package files'; fi
     report_file_change 'Plex update repository' /etc/apt/sources.list.d/plex.list
     report_file_change 'Plex signing key' /etc/apt/keyrings/plexmediaserver.v2.gpg
     report_file_change 'NAS management command' "$MANAGER"
@@ -1808,6 +2003,7 @@ report_managed_changes() {
     else status_line REVIEW ' NAS recovery not active'; fi
     status_line PRESERVED ' Plex library data and media'
     echo "  Managed file backup: $BACKUP"
+    report_package_changes
 }
 
 main() {
@@ -1866,6 +2062,8 @@ main() {
         [[ -t 0 && -t 1 ]] || { fail "Uninstall requires an interactive terminal."; return 1; }
         echo "Uninstall stops Plex and removes the package and NAS manager (no purge). Back up your library before continuing. NAS media is not deleted."
         confirm_uninstall </dev/tty || return $?
+        if confirm_plex_data_reset </dev/tty; then REMOVE_PLEX_DATA=1
+        else echo "Local Plex data will be kept."; fi
         uninstall_managed
         return 0
     fi
