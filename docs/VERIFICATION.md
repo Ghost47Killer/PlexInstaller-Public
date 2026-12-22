@@ -11,6 +11,9 @@ The installer and generated manager parse as Bash. A non-root, disposable Linux 
 - Injected failure in both initial install and upgrade, restoring managed file contents and prior service state.
 - Exactly one expected primary signing key required, rejecting additional or wrong primary keys.
 
+- Online bootstrap checks dependency installation order and rejects a modified installer or optional firewall script before either executes.
+- Firewall rendering rejects invalid/unrestricted networks and an uncovered current SSH session; mocked rollback restores the previous table, and confirmed changes are preserved.
+
 Run `bash tests/run.sh` from the repository root to reproduce. The fake package manager does not prove the real Plex APT endpoint or installation. The tests do not start actual systemd services, mount CIFS, or establish live playback.
 
 ## Live acceptance before stable release
@@ -25,5 +28,7 @@ Use a disposable Debian systemd VM and an isolated SMB share (not production).
 6. Perform a normal official APT package update on the isolated VM; confirm the systemd drop-in still gates Plex startup and media is accessible.
 
 Managed-file/service rollback is attempted on handled errors and INT/TERM. APT packages are not downgraded, and power loss/SIGKILL requires inspection and recovery from the root-only backup or VM snapshot. The installer reports rollback failures rather than claiming success. The NAS wizard runs after the core setup commits, so cancelled or failed initial NAS configuration leaves the manager installed and can be retried.
+
+Optional firewall acceptance: on a disposable Debian VM with console access, check real nftables syntax, client/SSH access from allowed networks, denied access from other addresses, IPv4/IPv6 DHCP/reboot behavior, timed rollback with no confirmation, successful apply and persistence across reboot, and disable. Existing firewall configurations must remain untouched. The local tests do not exercise real kernel nftables or a live SSH connection.
 
 Do not deploy to a production VM until these live tests pass.
