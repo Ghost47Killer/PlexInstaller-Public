@@ -28,6 +28,18 @@ printf '%s\n' 'PLEX_ALLOW=192.0.2.1' 'SSH_PORT=0' > "$work/config"
 SSH_CONNECTION= render_rules "$work/config" > "$work/rules"
 ! grep -q 'tcp dport 0 ' "$work/rules"
 echo "PASS: rendered allowlist, deny policy, invalid input and SSH safety"
+printf '%s\n' 'ALLOW=192.0.2.0/24' 'SSH_PORT=2222' > "$work/config"
+SSH_CONNECTION='192.0.2.12 50000 192.0.2.5 2222' render_rules "$work/config" > "$work/rules"
+grep -Fq 'ip saddr { 192.0.2.0/24 } tcp dport 32400 accept' "$work/rules"
+grep -Fq 'ip saddr { 192.0.2.0/24 } tcp dport 2222 accept' "$work/rules"
+! grep -Eq '^[[:space:]]+ip saddr .* } accept$' "$work/rules"
+printf '%s\n' 'ALLOW=0.0.0.0/0' >> "$work/config"
+if render_rules "$work/config" >/dev/null; then exit 1; fi
+printf '%s\n' 'ALLOW=192.0.2.0/24' 'SSH_PORT=0' > "$work/config"
+SSH_CONNECTION= render_rules "$work/config" > "$work/rules"
+grep -Fq 'ip saddr { 192.0.2.0/24 } tcp dport 32400 accept' "$work/rules"
+! grep -q 'tcp dport 22 accept' "$work/rules"
+echo "PASS: one shared allowlist opens only Plex and configured SSH; console-only excludes SSH"
 # Exercise the literal automatic rollback helper without touching the kernel.
 awk "/^    cat > .*<<'ROLLBACK'/ {inside=1;next} /^ROLLBACK$/ {inside=0} inside" firewall.sh > "$work/rollback.sh"
 mkdir "$work/bin" "$work/state"
@@ -78,28 +90,38 @@ chmod +x "$work/bin/ip"
 (
     CONF="$work/wizard.conf"
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
-    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\ny\nn\ny\nn\ny\n198.51.100.80\ny\nn\nn' > "$work/wizard-log"
+    # Accept all suggested addresses with Enter; then add another IP.
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\n\ny\n198.51.100.80\nn' > "$work/wizard-log"
     grep -Fxq 'SSH_PORT=2222' "$CONF"
-    grep -Fxq 'SSH_ALLOW=198.51.100.25/32' "$CONF"
-    grep -Fxq 'PLEX_ALLOW=192.0.2.0/27' "$CONF"
-    grep -Fxq 'PLEX_ALLOW=198.51.100.80/32' "$CONF"
-    ! grep -q '2001:db8:1::/64' "$CONF"
+    grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
+    grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
+    grep -Fxq 'ALLOW=198.51.100.80/32' "$CONF"
     ! grep -q '2001:db8' "$work/wizard-log"
-    ! grep -q 'SSH_ALLOW=192.0.2.0/27' "$CONF"
-    test "$(grep -c 'Interface ens18: 192.0.2.' "$work/wizard-log")" = 1
+    ! grep -q 'PLEX_ALLOW=\|SSH_ALLOW=' "$CONF"
+    test "$(grep -c 'ens18 (192.0.2.' "$work/wizard-log")" = 1
+    grep -Fq 'Allow all new IPs and networks listed above? [Y/n]' "$work/wizard-log"
     SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' render_rules "$CONF" > "$work/wizard-rules"
+    # Decline bulk approval and approve only the current SSH host.
+    printf '%s\n' 'SSH_PORT=22' > "$CONF"
+    SSH_CONNECTION='198.51.100.25 50000 192.0.2.12 2222' suggest_allowlist <<< $'y\nn\ny\nn\nn'
+    grep -Fxq 'ALLOW=198.51.100.25/32' "$CONF"
+    ! grep -q 'ALLOW=192.0.2.0/27' "$CONF"
+    # Decline every suggestion on a console: nothing is changed.
     printf '%s\n' 'SSH_PORT=22' > "$CONF"
     cp "$CONF" "$work/before"
     SSH_CONNECTION= suggest_allowlist <<< $'n\nn\nn\nn'
     cmp "$work/before" "$CONF"
-    SSH_CONNECTION= suggest_allowlist <<< $'y\nn\nn\ny'
+    # A preconfigured console-only policy retains the disabled SSH port.
+    printf '%s\n' 'SSH_PORT=0' > "$CONF"
+    SSH_CONNECTION= suggest_allowlist <<< $'y\nn'
     grep -Fxq 'SSH_PORT=0' "$CONF"
-    grep -Fxq 'PLEX_ALLOW=192.0.2.0/27' "$CONF"
+    grep -Fxq 'ALLOW=192.0.2.0/27' "$CONF"
     cp "$work/before" "$CONF"
     if SSH_CONNECTION= suggest_allowlist <<< y; then exit 1; fi
     cmp "$work/before" "$CONF"
+
 )
-echo "PASS: SSH source and port, interface network suggestions, manual IP entry, opt-in only, EOF"
+echo "PASS: shared bulk-default approval, individual fallback, manual IP entry, IPv4 suggestions and EOF"
 # No host changes: mock editor/apply and the installed command.
 interactive_session() { return 0; }
 CMD="$work/manager"
