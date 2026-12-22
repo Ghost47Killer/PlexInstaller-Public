@@ -8,7 +8,7 @@ If you skipped NAS setup during installation, run:
 sudo plex-nas configure
 ```
 
-Enter the NAS address and credentials in the interactive wizard. Read-only storage is the default. Plex remains stopped until the configured share passes its checks.
+Enter the NAS address and credentials in the interactive wizard. Read-only storage is the default. If authentication or mounting fails, choose `R` to retry or `S` to skip. Retrying authentication lets you keep or change the NAS address; retrying a mount uses the saved credentials and share. Skipping keeps recovery disabled until you configure storage again. Plex remains stopped until the configured share passes its checks.
 
 ## Change settings later
 
