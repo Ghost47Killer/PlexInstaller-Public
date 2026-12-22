@@ -26,8 +26,8 @@ status_line() {
 }
 
 INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/86ebbe1b3f851537ab6afdcd98eaa93869121d54/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/477b6cb4c32b50ca7e44ebffefdfc6b40f8c23e5/firewall.sh'
-FIREWALL_SHA256='a6444a62e48d2f8accf92883a1df8ef1c3bfbc41372e9e9bf1acba24769836e3'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/91e725ccdcba5158c1735750ea6685474d95930f/firewall.sh'
+FIREWALL_SHA256='d712d700beff7570be3c4e52449abc098a6f3b58154b6a35abbf60192ce37e50'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
 INSTALL_SHA256='1bab8ac7d6da63137f5496bed50de0659946dfe8424ba2370b4b8ace572f4d9a'
@@ -79,58 +79,13 @@ firewall_footprint() {
     return 1
 }
 
-# Normalize only the managed ruleset grammar; reject other tables, chains,
-# expressions or missing base protections. Compare access semantics, not
-# nft's formatting of singleton sets, host prefixes, names or CIDR order.
-firewall_rule_fingerprint() {
-    python3 - "$1" <<'PYRULES'
-import ipaddress, json, re, sys
-from pathlib import Path
-def canonical(line):
-    return " ".join(line.split()).rstrip(";")
-try:
-    rows = [canonical(x) for x in Path(sys.argv[1]).read_text().splitlines() if x.strip()]
-    if len(rows) < 12 or rows[:2] != ["table inet plexinstaller {", "chain input {"] or rows[-2:] != ["}", "}"]:
-        raise ValueError("unexpected table or chain")
-    if rows[2] not in ("type filter hook input priority filter; policy drop", "type filter hook input priority 0; policy drop"):
-        raise ValueError("missing default-drop input policy")
-    fixed = rows[3:10]
-    fixed[0] = fixed[0].replace("iifname lo ", 'iifname "lo" ')
-    fixed[2] = re.sub(r"ct state\s*\{?\s*(established\s*,\s*related|related\s*,\s*established)\s*\}?\s+accept", "ct state established,related accept", fixed[2])
-    fixed[3] = fixed[3].replace("ip protocol 1 ", "ip protocol icmp ")
-    fixed[4] = fixed[4].replace("meta l4proto 58 ", "meta l4proto ipv6-icmp ")
-    if fixed != ['iifname "lo" accept', "ct state invalid drop", "ct state established,related accept",
-                  "ip protocol icmp accept", "meta l4proto ipv6-icmp accept", "udp sport 67 udp dport 68 accept",
-                  "ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept"]:
-        raise ValueError("missing or changed essential rules")
-    access = {}
-    for row in rows[10:-2]:
-        m = re.fullmatch(r"(ip6?) saddr (\{[^}]+\}|\S+) (tcp|udp) dport ([0-9]+) accept", row)
-        if not m:
-            raise ValueError("unexpected managed rule")
-        family, source, proto, port = m.groups()
-        port = int(port)
-        if not 1 <= port <= 65535:
-            raise ValueError("invalid destination port")
-        nets = access.setdefault((family, proto, port), [])
-        for value in source.strip("{} ").split(","):
-            value = value.strip()
-            if "-" in value:
-                first, last = (ipaddress.ip_address(x) for x in value.split("-",1))
-                incoming = list(ipaddress.summarize_address_range(first,last))
-            else:
-                incoming = [ipaddress.ip_network(value, strict=False)]
-            for net in incoming:
-                if net.version != (6 if family=="ip6" else 4) or net.prefixlen == 0:
-                    raise ValueError("invalid source network")
-                nets.append(net)
-    if not any(proto=="tcp" and port==32400 for _,proto,port in access):
-        raise ValueError("no confirmed Plex access")
-    print(json.dumps([[list(k), [str(n) for n in ipaddress.collapse_addresses(v)]] for k,v in sorted(access.items())]))
-except (OSError, ValueError) as exc:
-    print(f"Firewall rules failed policy validation: {exc}", file=sys.stderr)
-    sys.exit(1)
-PYRULES
+# Use the same verified policy parser as the firewall manager. Health checks and
+# repair must agree on what constitutes the managed ruleset.
+verified_firewall_fingerprint() {
+    SSH_CONNECTION= bash -c 'source "$1"; firewall_rule_fingerprint "$2" "${3:-strict}"' _ "$@"
+}
+verified_firewall_repair_preflight() {
+    bash -c 'source "$1"; firewall_rule_fingerprint "$2" check-ssh >/dev/null && check_other_firewall' _ "$1" "$FIREWALL_RULES"
 }
 
 verify_firewall_policy() (
@@ -145,8 +100,8 @@ verify_firewall_policy() (
         status_line REVIEW ' Saved firewall allowlist is invalid.'; return 1
     fi
     status_line OK ' Saved allowlist syntax'
-    if nft -n list table inet plexinstaller > "$work/live" 2>/dev/null; then live=yes
-    elif ! nft -n list ruleset >/dev/null 2>&1; then
+    if nft list table inet plexinstaller > "$work/live" 2>/dev/null; then live=yes
+    elif ! nft list ruleset >/dev/null 2>&1; then
         status_line REVIEW ' Cannot inspect live nftables rules.'; return 1
     fi
     if [[ ! -f "$FIREWALL_RULES" ]]; then
@@ -156,7 +111,7 @@ verify_firewall_policy() (
         status_line OFF ' No confirmed firewall rules (choose Reconfigure to enable)'
         return 0
     fi
-    saved_fp=$(firewall_rule_fingerprint "$FIREWALL_RULES") ||
+    saved_fp=$(verified_firewall_fingerprint "$work/firewall.sh" "$FIREWALL_RULES") ||
         { status_line REVIEW ' Confirmed firewall rules are malformed or unsafe.'; return 1; }
     # nft --check validates the replacement in the kernel without applying it.
     if [[ "$live" == yes ]]; then printf 'delete table inet plexinstaller\n' > "$work/check"
@@ -167,25 +122,41 @@ verify_firewall_policy() (
     fi
     status_line OK ' Confirmed firewall rules validated'
     if SSH_CONNECTION= bash -c 'source "$1"; render_rules "$2"' _ "$work/firewall.sh" "$FIREWALL_CONF" > "$work/proposed" 2>/dev/null &&
-       proposed_fp=$(firewall_rule_fingerprint "$work/proposed") && [[ "$proposed_fp" == "$saved_fp" ]]; then
+       proposed_fp=$(verified_firewall_fingerprint "$work/firewall.sh" "$work/proposed") && [[ "$proposed_fp" == "$saved_fp" ]]; then
         status_line OK ' Allowlist matches confirmed rules'
     else
         status_line INFO ' Allowlist contains unapplied changes (choose Reconfigure or Apply)'
     fi
+    local enabled=no active=no
+    if systemctl is-enabled --quiet "$(basename "$FIREWALL_UNIT")"; then enabled=yes; fi
+    if systemctl is-active --quiet "$(basename "$FIREWALL_UNIT")"; then active=yes; fi
     if [[ "$live" == yes ]]; then
-        live_fp=$(firewall_rule_fingerprint "$work/live") || { status_line REVIEW ' Unexpected live firewall structure.'; return 1; }
-        if [[ "$live_fp" != "$saved_fp" ]]; then
-            status_line REVIEW ' Active firewall differs from confirmed rules.'; return 1
-        fi
-        status_line OK ' Live rules match confirmed rules'
-        if systemctl is-enabled --quiet "$(basename "$FIREWALL_UNIT")" &&
-           systemctl is-active --quiet "$(basename "$FIREWALL_UNIT")"; then
-            status_line OK ' Firewall service enabled for reboot'
+        live_fp=$(verified_firewall_fingerprint "$work/firewall.sh" "$work/live" live) || { status_line REVIEW ' Unknown live firewall structure; no automatic changes.'; return 1; }
+        if [[ "$live_fp" == "$saved_fp" ]]; then
+            status_line OK ' Live rules match confirmed rules'
+        elif [[ "$enabled" == no ]]; then
+            status_line REVIEW ' Live rules differ but startup is disabled; use Reconfigure to review.'; return 1
         else
-            status_line REVIEW ' Active rules are not confirmed persistent across reboot.'; return 1
+            verified_firewall_repair_preflight "$work/firewall.sh" || { status_line REVIEW ' Conflicting firewall or SSH access not covered; automatic repair is unsafe.'; return 1; }
+            status_line REPAIR ' Active firewall differs from confirmed rules; Repair restores confirmed rules only.'
+            return 4
         fi
-    elif systemctl is-enabled --quiet "$(basename "$FIREWALL_UNIT")"; then
-        status_line REVIEW ' Firewall is enabled but no active managed table was found.'; return 1
+        if [[ "$enabled" == yes && "$active" == yes ]]; then
+            status_line OK ' Firewall service enabled for reboot'
+        elif [[ "$enabled" == yes ]]; then
+            verified_firewall_repair_preflight "$work/firewall.sh" || { status_line REVIEW ' Conflicting firewall or SSH access not covered; automatic repair is unsafe.'; return 1; }
+            status_line REPAIR ' Firewall service inactive; Repair restores the confirmed service.'
+            return 4
+        elif [[ ! -f "$FIREWALL_UNIT" ]]; then
+            status_line REPAIR ' Firewall service file missing; Repair restores the manager and unit without enabling it.'
+            return 4
+        else
+            status_line INFO ' Firewall live; startup intentionally disabled. Repair will not enable it.'
+        fi
+    elif [[ "$enabled" == yes ]]; then
+        verified_firewall_repair_preflight "$work/firewall.sh" || { status_line REVIEW ' Conflicting firewall or SSH access not covered; automatic repair is unsafe.'; return 1; }
+        status_line REPAIR ' Enabled firewall has no active managed table; Repair restores confirmed rules.'
+        return 4
     else
         status_line OFF ' Firewall intentionally inactive (choose Reconfigure to enable)'
     fi
@@ -238,7 +209,9 @@ firewall_health() {
         fi
     fi
     if (( blocked == 0 && deps_missing == 0 )); then
-        verify_firewall_policy || blocked=1
+        local policy_rc=0
+        verify_firewall_policy || policy_rc=$?
+        case "$policy_rc" in 0) :;; 4) missing=1;; *) blocked=1;; esac
     fi
     (( blocked == 0 )) || return 5
     (( missing == 0 )) || return 4
@@ -258,7 +231,7 @@ installation_health() (
         return 5
     fi
     if (( rc == 4 || fw_rc == 4 )); then
-        status_line REPAIR ' Missing components detected. Choose Repair.'
+        status_line REPAIR ' Missing components or repairable configuration detected. Choose Repair.'
         return 4
     fi
     status_line OK ' Installed components are present.'
@@ -271,10 +244,10 @@ select_mode() {
     if managed_installation; then
         if [[ "$checked_health" == 0 ]]; then health_rc=0
         else installation_health || health_rc=$?; fi
-        if (( health_rc == 5 )); then echo "Some components need manual review. Repair will not overwrite unrecognized files."; fi
+        if (( health_rc == 5 )); then echo "Some components need review. Update / Repair checks and repairs safe components; unsafe or unrecognized configuration will not be overwritten."; fi
         case "$requested" in
-            --repair) (( health_rc != 5 )) || return 1; SELECTED_MODE="$requested"; return 0;;
-            --upgrade) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; else echo "Manual review required before Update / Repair."; return 1; fi; return 0;;
+            --repair) SELECTED_MODE="$requested"; return 0;;
+            --upgrade) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; else SELECTED_MODE=--repair; fi; return 0;;
             --reconfigure|--uninstall|--reset) SELECTED_MODE="$requested"; return 0;;
             --install) echo 'PlexInstaller is already installed; rerun without --install for the menu.' >&2; return 1;;
         esac
@@ -283,9 +256,9 @@ select_mode() {
         if (( health_rc == 0 )); then
             printf '  %-19s %s\n' '1) Update / Repair' 'Update Debian, Plex and installer; keep settings'
         elif (( health_rc == 4 )); then
-            printf '  %-19s %s\n' '1) Update / Repair' 'Repair missing components and update packages'
+            printf '  %-19s %s\n' '1) Update / Repair' 'Repair components and confirmed settings; update packages'
         else
-            printf '  %-19s %s\n' '1) Update / Repair' 'Unavailable until manual review'
+            printf '  %-19s %s\n' '1) Update / Repair' 'Repair safe components; report remaining review items'
         fi
         printf '  %-19s %s\n' '2) Reconfigure' 'Change NAS or firewall settings'
         printf '  %-19s %s\n' '3) Uninstall' 'Remove Plex; optionally erase local data'
@@ -293,7 +266,7 @@ select_mode() {
         printf '  %-19s %s\n\n' '0) Exit' 'Make no changes'
         while read -e -r -p 'Choose an option [0]: ' answer; do
             case "${answer,,}" in
-                1|u|update|repair) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; elif (( health_rc == 4 )); then SELECTED_MODE=--repair; return 0; else echo "Manual review required before Update / Repair."; fi;;
+                1|u|update|repair) if (( health_rc == 0 )); then SELECTED_MODE=--upgrade; return 0; else SELECTED_MODE=--repair; return 0; fi;;
                 2|r|reconfigure) SELECTED_MODE=--reconfigure; return 0;;
                 3|uninstall) SELECTED_MODE=--uninstall; return 0;;
                 4|reset) SELECTED_MODE=--reset; return 0;;
@@ -396,7 +369,7 @@ download_and_run() (
         if firewall_footprint && [[ "$FIREWALL_CHOICE" != no ]]; then
             local fw_rc=0
             firewall_health || fw_rc=$?
-            if (( fw_rc == 5 )); then echo "Plex repaired; firewall needs manual review. No firewall rules changed." >&2; return 1; fi
+            if (( fw_rc == 5 )); then echo "Safe Plex components checked/repaired; firewall still needs manual review. No firewall rules changed." >&2; return 5; fi
             WITH_FIREWALL=1
             firewall_action=(setup --no-configure)
         fi
@@ -424,6 +397,21 @@ download_and_run() (
         if ! bash "$work/firewall.sh" "${firewall_action[@]}"; then
             echo 'Plex operation completed; optional firewall operation failed.' >&2
             return 1
+        fi
+        # Restore known runtime drift only after manager/dependencies have been repaired.
+        # A disabled optional firewall is never activated by Update / Repair.
+        if [[ "$mode" == --repair ]]; then
+            local after_rc=0
+            firewall_health || after_rc=$?
+            case "$after_rc" in
+                0) ;;
+                4)
+                    if ! bash "$work/firewall.sh" repair; then
+                        echo 'Plex repaired; confirmed firewall restoration not completed.' >&2
+                        return 1
+                    fi;;
+                *) echo 'Safe Plex components checked/repaired; firewall still needs manual review. No firewall rules changed.' >&2; return 5;;
+            esac
         fi
     fi
     if [[ "$mode" == --repair || "$mode" == --upgrade ]]; then installation_health
@@ -458,7 +446,7 @@ select_firewall() {
 # Interactive management stays open until Exit, uninstall, or a failed operation.
 # Explicit command-line modes and first-time installation remain one-shot.
 manage_session() {
-    local requested="$1" rc=0 checked_health=
+    local requested="$1" rc=0 checked_health= restore_errexit=0
     shift
     while true; do
         rc=0
@@ -468,8 +456,17 @@ manage_session() {
         (( rc == 0 )) || return "$rc"
         # Do not put the installer in an if/|| condition: its transaction shell
         # relies on errexit to stop when a command fails.
+        restore_errexit=0
+        [[ $- != *e* ]] || restore_errexit=1
+        set +e
         download_and_run "$SELECTED_MODE" "$@"
         rc=$?
+        (( restore_errexit == 0 )) || set -e
+        if (( rc == 5 )) && [[ "$requested" == auto && "$SELECTED_MODE" == --repair ]] && online_interactive; then
+            echo "Repair cannot safely resolve every review item. Review the reported details or choose Reconfigure."
+            checked_health=
+            continue
+        fi
         (( rc == 0 )) || return "$rc"
         if [[ "$requested" != auto ]] || ! online_interactive; then return 0; fi
         case "$SELECTED_MODE" in
