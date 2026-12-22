@@ -139,12 +139,14 @@ FIREWALL_CHOICE=ask
 download_and_run --upgrade
 test "$(cat "$RESULT_FILE")" = --upgrade
 test "$(cat "$FIREWALL_RESULT")" = $'setup\n--no-configure'
-download_and_run --reconfigure <<< $'n\ny'
+show_nas_summary() { echo "NAS settings shown" > "$RESULT_FILE-summary"; }
+download_and_run --reconfigure <<< n
+test "$(cat "$RESULT_FILE-summary")" = "NAS settings shown"
 test "$(cat "$RESULT_FILE")" = $'--reconfigure\n--no-configure'
-test "$(cat "$FIREWALL_RESULT")" = setup
-download_and_run --reconfigure <<< $'\n\n'
+test "$(cat "$FIREWALL_RESULT")" = $'setup\n--reconfigure'
+download_and_run --reconfigure <<< ""
 test "$(cat "$RESULT_FILE")" = --reconfigure
-test "$(cat "$FIREWALL_RESULT")" = setup
+test "$(cat "$FIREWALL_RESULT")" = $'setup\n--reconfigure'
 rm -f "$FIREWALL_RESULT"
 download_and_run --uninstall <<< ""
 test "$(cat "$RESULT_FILE")" = --uninstall
