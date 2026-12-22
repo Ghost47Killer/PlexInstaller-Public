@@ -95,3 +95,46 @@ test "$result" = 42
 test ! -e "$FIREWALL_RESULT"
 echo "PASS: firewall prompt at end; skip and failed install paths"
 
+
+managed_installation() { return 0; }
+partial_installation() { return 1; }
+plex_package_present() { return 1; }
+online_interactive() { return 0; }
+select_mode auto <<< 1; test "$SELECTED_MODE" = --upgrade
+select_mode auto <<< 2; test "$SELECTED_MODE" = --reconfigure
+select_mode auto <<< 3; test "$SELECTED_MODE" = --uninstall
+rc=0
+select_mode auto <<< 0 || rc=$?
+test "$rc" = 3
+if select_mode --install; then exit 1; fi
+managed_installation() { return 1; }
+select_mode auto; test "$SELECTED_MODE" = --install
+plex_package_present() { return 0; }
+if select_mode auto; then exit 1; fi
+echo "PASS: existing installation menu, cancellation, and unmanaged Plex refusal"
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$RESULT_FILE"' > "$fixture_path"
+printf '%s\n' '#!/bin/bash' 'printf "%s\n" "$@" > "$FIREWALL_RESULT"' > "$firewall_fixture"
+INSTALL_SHA256=$(sha256sum "$fixture_path" | cut -d ' ' -f1)
+FIREWALL_SHA256=$(sha256sum "$firewall_fixture" | cut -d ' ' -f1)
+firewall_present() { return 0; }
+FIREWALL_CHOICE=ask
+download_and_run --upgrade
+test "$(cat "$RESULT_FILE")" = --upgrade
+test "$(cat "$FIREWALL_RESULT")" = $'setup\n--no-configure'
+download_and_run --reconfigure <<< $'n\ny'
+test "$(cat "$RESULT_FILE")" = $'--reconfigure\n--no-configure'
+test "$(cat "$FIREWALL_RESULT")" = setup
+download_and_run --reconfigure <<< $'y\nn'
+test "$(cat "$RESULT_FILE")" = --reconfigure
+rm -f "$FIREWALL_RESULT"
+download_and_run --uninstall <<< y
+test "$(cat "$RESULT_FILE")" = --uninstall
+test "$(cat "$FIREWALL_RESULT")" = uninstall
+rm -f "$FIREWALL_RESULT"
+download_and_run --uninstall <<< n
+test ! -e "$FIREWALL_RESULT"
+printf '%s\n' '#!/bin/bash' 'exit 3' > "$fixture_path"
+INSTALL_SHA256=$(sha256sum "$fixture_path" | cut -d ' ' -f1)
+download_and_run --uninstall <<< y
+test ! -e "$FIREWALL_RESULT"
+echo "PASS: update preserves firewall, separate reconfigure choices, optional uninstall and cancelled uninstall"
