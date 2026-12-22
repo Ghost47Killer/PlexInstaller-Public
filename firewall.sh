@@ -46,6 +46,7 @@ Plex firewall manager
   sudo plex-firewall edit                Open advanced configuration editor
   sudo plex-firewall preview             Validate and display the rules
   sudo plex-firewall apply               Apply with timed rollback and confirmation
+  sudo plex-firewall repair              Restore confirmed policy (never enable a disabled firewall)
   sudo plex-firewall status              Display active managed rules
   sudo plex-firewall recover             Restore an interrupted firewall transaction
   sudo plex-firewall disable             Disable only the managed firewall
@@ -160,6 +161,92 @@ except (ValueError, OSError) as exc:
     print(f"Invalid firewall configuration: {exc}", file=sys.stderr)
     sys.exit(1)
 PY
+}
+# Only recognize the exact managed table/chain grammar. The live mode allows
+# drift among recognized rules (including missing essential rules), never
+# an unknown expression or additional table/chain. Normalize nft numeric
+# and symbolic presentation without treating an actual policy change as equal.
+firewall_rule_fingerprint() {
+    python3 - "$1" "${2:-strict}" "${SSH_CONNECTION:-}" <<'PYRULES'
+import ipaddress, json, re, sys
+from pathlib import Path
+BASE = ['iifname "lo" accept', 'ct state invalid drop', 'ct state established,related accept',
+        'ip protocol icmp accept', 'meta l4proto ipv6-icmp accept',
+        'udp sport 67 udp dport 68 accept', 'ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept']
+def canonical(line):
+    return " ".join(line.split()).rstrip(";")
+def essential(row):
+    row = row.replace("iifname lo ", 'iifname "lo" ')
+    state = re.fullmatch(r"ct state ([\w{},\s]+) (drop|accept)", row)
+    if state:
+        values, verdict = state.groups()
+        mask = 0
+        for value in values.strip("{} ").split(","):
+            value = value.strip().lower()
+            names = {"invalid":1, "established":2, "related":4, "new":8, "untracked":64}
+            try: mask |= names[value] if value in names else int(value, 0)
+            except ValueError: return row
+        if mask == 1 and verdict == "drop": return BASE[1]
+        if mask == 6 and verdict == "accept": return BASE[2]
+    row = re.sub(r"^ip protocol (?:1|icmp) accept$", BASE[3], row)
+    row = re.sub(r"^meta l4proto (?:58|ipv6-icmp|icmpv6|icmp6) accept$", BASE[4], row)
+    for named, numeric in (("bootps", "67"), ("bootpc", "68"), ("dhcpv6-client", "546"), ("dhcpv6-server", "547")):
+        row = re.sub(r"(?<=port )"+named+r"(?= )", numeric, row)
+    return row
+try:
+    strict = sys.argv[2] != "live"
+    rows = [canonical(x) for x in Path(sys.argv[1]).read_text().splitlines() if x.strip()]
+    if len(rows) < 5 or rows[:2] != ["table inet plexinstaller {", "chain input {"] or rows[-2:] != ["}", "}"]:
+        raise ValueError("unexpected table or chain")
+    policy = re.fullmatch(r"type filter hook input priority (?:filter|0); policy (drop|accept)", rows[2])
+    if not policy:
+        raise ValueError("unexpected input chain hook or priority")
+    policy = policy.group(1)
+    access, base, sequence = {}, [], []
+    for original in rows[3:-2]:
+        row = essential(original)
+        if row in BASE:
+            base.append(row)
+            sequence.append(row)
+            continue
+        m = re.fullmatch(r"(ip6?) saddr (\{[^}]+\}|\S+) (tcp|udp) dport ([0-9]+) accept", row)
+        if not m:
+            raise ValueError("unexpected managed rule")
+        sequence.append("access")
+        family, source, proto, port = m.groups()
+        port = int(port)
+        if not 1 <= port <= 65535:
+            raise ValueError("invalid destination port")
+        nets = access.setdefault((family, proto, port), [])
+        for value in source.strip("{} ").split(","):
+            value = value.strip()
+            if "-" in value:
+                first, last = (ipaddress.ip_address(x) for x in value.split("-",1))
+                incoming = list(ipaddress.summarize_address_range(first,last))
+            else:
+                incoming = [ipaddress.ip_network(value, strict=False)]
+            for net in incoming:
+                if net.version != (6 if family=="ip6" else 4) or net.prefixlen == 0:
+                    raise ValueError("invalid source network")
+                nets.append(net)
+    essential_order = sequence[:len(BASE)] == BASE and base == BASE
+    if strict and (not essential_order or policy != "drop"):
+        raise ValueError("missing or changed essential rules")
+    if strict and not any(proto=="tcp" and port==32400 for _,proto,port in access):
+        raise ValueError("no confirmed Plex access")
+    if sys.argv[2] == "check-ssh" and sys.argv[3]:
+        fields = sys.argv[3].split()
+        if len(fields) != 4:
+            raise ValueError("Cannot validate current SSH session")
+        peer, listener = ipaddress.ip_address(fields[0]), int(fields[3])
+        nets = access.get(("ip6" if peer.version == 6 else "ip", "tcp", listener), [])
+        if not any(peer in n for n in nets):
+            raise ValueError("Current SSH connection is not covered by confirmed rules")
+    print(json.dumps([policy, essential_order, [[list(k), [str(n) for n in ipaddress.collapse_addresses(v)]] for k,v in sorted(access.items())]]))
+except (OSError, ValueError, TypeError) as exc:
+    print(f"Firewall rules failed policy validation: {exc}", file=sys.stderr)
+    sys.exit(1)
+PYRULES
 }
 check_other_firewall() {
     local svc state tool
@@ -767,14 +854,18 @@ apply_rules() (
     require_host
     safe_config
     [[ -f "$UNIT" && -x "$CMD" && -d "$DIR" && ! -L "$DIR" ]] || { die "Run firewall.sh setup first."; return 1; }
-    interactive_session || { die "Apply requires an interactive console or SSH session."; return 1; }
     exec 9>"$UNINSTALL_LOCK"
     flock -n 9 || { die "Another firewall change is running."; return 1; }
     recover_transaction
     safe_confirmed_rules
     check_other_firewall
     local work="$DIR/.firewall-transaction" timer armed=0 enabled_before=no active_before=no answer read_rc=0 rollback_reason=
-    local proposal="${1:-}" baseline="${2:-}"
+    local proposal="${1:-}" baseline="${2:-}" repair="${3:-}" saved_fp live_fp
+    if [[ "$repair" == confirmed ]]; then
+        [[ -f "$RULES" ]] || { die "No confirmed firewall rules to repair."; return 1; }
+        saved_fp=$(firewall_rule_fingerprint "$RULES" check-ssh) || return 1
+        systemctl is-enabled --quiet "$SERVICE" || { echo "Firewall is disabled for startup; repair will not enable it."; return 3; }
+    fi
     if [[ -n "$proposal" ]]; then
         [[ "$proposal" == "$DIR"/.firewall-proposal-*/proposal && "$baseline" == "${proposal%/proposal}/baseline" && -f "$proposal" && ! -L "$proposal" && -f "$baseline" && ! -L "$baseline" ]] ||
             { die "Invalid guided firewall proposal."; return 1; }
@@ -805,7 +896,7 @@ apply_rules() (
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    render_rules "${proposal:-$CONF}" > "$work/new.nft"
+    if [[ "$repair" == confirmed ]]; then cp -p "$RULES" "$work/new.nft"; else render_rules "${proposal:-$CONF}" > "$work/new.nft"; fi
     printf '
 %s
 %s
@@ -814,6 +905,20 @@ apply_rules() (
     echo "  Other inbound connections are blocked. Outbound traffic remains available."
     if nft list table inet "$TABLE" > "$work/previous-live" 2>/dev/null; then
         [[ -f "$RULES" ]] || { die "An unrecognized table named $TABLE exists."; return 1; }
+        if [[ "$repair" == confirmed ]]; then
+            live_fp=$(firewall_rule_fingerprint "$work/previous-live" live) || { die "Unknown live firewall structure; manual review required."; return 1; }
+            if [[ "$saved_fp" == "$live_fp" ]]; then
+                if [[ "$active_before" == yes ]]; then
+                    status_line UNCHANGED " Confirmed firewall is active and persistent."
+                else
+                    # No live policy change: boot observes the identical table
+                    # under this lock, so just restore the already-enabled service.
+                    systemctl start "$SERVICE" || return 1
+                    status_line RESTORED " Firewall service; confirmed live rules unchanged."
+                fi
+                return 0
+            fi
+        fi
         printf 'delete table inet %s
 ' "$TABLE" > "$work/transaction.nft"
     else
@@ -826,6 +931,7 @@ apply_rules() (
 ' "$CONF" "$RULES" "$SERVICE" "$enabled_before" "$active_before" > "$work/paths"
     cat "$work/new.nft" >> "$work/transaction.nft"
     nft --check -f "$work/transaction.nft"
+    interactive_session || { die "Restoring live firewall rules requires an interactive console or SSH session."; return 1; }
     echo "Only incoming traffic is filtered. Open a second SSH session and test Plex after applying."
     confirm_firewall_apply || { echo "Firewall configuration declined; previous settings retained."; return 3; }
     cat > "$work/rollback.sh" <<'ROLLBACK'
@@ -906,8 +1012,10 @@ ROLLBACK
     fi
     touch "$work/persisting"
     sync -f "$work"
-    install -m 600 "$work/new.nft" "$RULES.transaction-new"
-    mv -fT "$RULES.transaction-new" "$RULES"
+    if [[ "$repair" != confirmed ]]; then
+        install -m 600 "$work/new.nft" "$RULES.transaction-new"
+        mv -fT "$RULES.transaction-new" "$RULES"
+    fi
     if [[ -n "$proposal" ]]; then
         install -m 600 "$work/proposed-config" "$CONF.transaction-new"
         mv -fT "$CONF.transaction-new" "$CONF"
@@ -966,7 +1074,8 @@ main() {
         edit) edit_config;;
         preview) require_host; safe_config; render_rules "$CONF";;
         apply) apply_with_retry direct;;
-        apply-once) apply_rules "${2:-}" "${3:-}";;
+        apply-once) apply_rules "${2:-}" "${3:-}" "${4:-}";;
+        repair) apply_rules "" "" confirmed;;
         status) require_host; nft list table inet "$TABLE";;
         recover) ( require_host; exec 9>"$UNINSTALL_LOCK"; flock -n 9 || { die "Another firewall change is running."; return 1; }; recover_transaction; echo "Any interrupted firewall transaction has been restored." );;
         disable) ( require_host; exec 9>"$UNINSTALL_LOCK"; flock -n 9 || { die "Another firewall change is running."; return 1; }; recover_transaction; systemctl disable --now "$SERVICE"; deactivate; echo "Managed rules disabled; configuration retained." );;
