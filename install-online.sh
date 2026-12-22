@@ -2,11 +2,11 @@
 # Download the audited installer only after preparing TLS/download dependencies.
 set -euo pipefail
 umask 077
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/d965f144f053c45106408e5205fda6695365dc48/install.sh'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/c7fe1287e1a289648fbe08b64cbe2af3be4812c9/install.sh'
 FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/da2de6767bcba356e0bff9f4a1394bee9ddf5ca9/firewall.sh'
 FIREWALL_SHA256='87660bb218cf05d3f3c168328c4c4b3bbd64f22d55f7bd68833b0e0b5f8830d0'
 WITH_FIREWALL=0
-INSTALL_SHA256='170dfda170d5f4729ece6e71014c07517e3eb863795ddf86074a8ab8b4f8e233'
+INSTALL_SHA256='e15708531f0f8caaf17169e7803cfadd63649f7c98f8e2ed0c5f9af379eb841b'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
