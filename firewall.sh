@@ -9,6 +9,8 @@ RULES=$DIR/firewall.nft
 SERVICE=plexinstaller-firewall.service
 UNIT=/etc/systemd/system/$SERVICE
 TABLE=plexinstaller
+BACKUP_ROOT=/root/plex-nas-backups
+UNINSTALL_LOCK=/run/lock/plexinstaller-firewall.lock
 
 die() { echo "ERROR: $*" >&2; return 1; }
 usage() {
@@ -16,6 +18,8 @@ usage() {
 Plex firewall manager
   sudo bash firewall.sh setup            Install manager and open configuration in an interactive terminal
   sudo plex-firewall configure           Guided IP setup, review and apply with rollback
+  sudo bash firewall.sh setup --no-configure  Update manager without changing active rules
+  sudo bash firewall.sh uninstall        Remove managed firewall and retain a backup
   sudo plex-firewall edit                Open advanced configuration editor
   sudo plex-firewall preview             Validate and display the rules
   sudo plex-firewall apply               Apply with timed rollback and confirmation
@@ -366,7 +370,7 @@ UNIT
     echo "Edit: sudo nano $CONF"
     echo "Preview: sudo plex-firewall preview"
     echo "Apply: sudo plex-firewall apply"
-    configure_after_setup
+    if [[ "${1:-}" != --no-configure ]]; then configure_after_setup; fi
 }
 deactivate() {
     [[ -f "$RULES" && -f "$UNIT" ]] || { die "No managed firewall configuration."; return 1; }
@@ -465,9 +469,39 @@ ROLLBACK
     flock -u 8
     echo "Firewall applied and saved for reboot. Edit $CONF to change the allowlist."
 )
+uninstall_firewall() (
+    require_host
+    local path backup
+    [[ -f "$CMD" && ! -L "$CMD" && -f "$UNIT" && ! -L "$UNIT" ]] ||
+        { die "No complete managed firewall installation; nothing removed."; return 1; }
+    grep -Fq "Optional host-only nftables firewall" "$CMD" &&
+        grep -Fxq "ExecStart=/usr/local/sbin/plex-firewall boot" "$UNIT" ||
+        { die "Unexpected firewall manager or unit; nothing removed."; return 1; }
+    for path in "$CONF" "$CMD" "$UNIT" "$RULES"; do
+        [[ ! -L "$path" && ! -d "$path" ]] || { die "Unexpected path $path; nothing removed."; return 1; }
+    done
+    exec 9>"$UNINSTALL_LOCK"
+    flock -n 9 || { die "Firewall changes are in progress; retry later."; return 1; }
+    if nft list table inet "$TABLE" >/dev/null 2>&1 && [[ ! -f "$RULES" ]]; then
+        die "Unrecognized firewall table; no changes made."; return 1
+    fi
+    mkdir -p "$BACKUP_ROOT"
+    chmod 700 "$BACKUP_ROOT"
+    backup=$(mktemp -d "$BACKUP_ROOT/firewall-uninstall-XXXXXXXX")
+    for path in "$CONF" "$CMD" "$UNIT" "$RULES"; do
+        [[ ! -f "$path" ]] || cp -p -- "$path" "$backup/"
+    done
+    systemctl disable --now "$SERVICE"
+    if nft list table inet "$TABLE" >/dev/null 2>&1; then nft delete table inet "$TABLE"; fi
+    rm -f -- "$CONF" "$CMD" "$UNIT" "$RULES"
+    systemctl daemon-reload
+    echo "Managed firewall removed. Backup: $backup. No other firewall rules or packages removed."
+)
+
 main() {
     case "${1:-help}" in
-        setup) setup;;
+        setup) [[ $# -le 2 && ( $# -eq 1 || "$2" == --no-configure ) ]] || { usage; return 2; }; setup "${2:-}";;
+        uninstall) uninstall_firewall;;
         configure) configure_rules;;
         edit) edit_config;;
         preview) require_host; safe_config; render_rules "$CONF";;
