@@ -2,6 +2,29 @@
 # Optional host-only nftables firewall. Setup activates rules only after interactive confirmation.
 set -Eeuo pipefail
 umask 077
+
+# Color only human-facing status labels; keep redirected output clean.
+status_label() {
+    local label="$1" color=
+    if [[ -t 1 && ${TERM:-dumb} != dumb && -z ${NO_COLOR:-} ]]; then
+        case "$label" in
+            OK|PASS|RESTORED|CREATED|ON) color=32;;
+            UPDATED) color=36;;
+            UNCHANGED|INFO|OFF) color=37;;
+            PRESERVED) color=94;;
+            REPAIR) color=33;;
+            REVIEW|FAIL|ERROR) color=31;;
+        esac
+    fi
+    if [[ -n "$color" ]]; then printf '\033[%sm[%s]\033[0m' "$color" "$label"
+    else printf '[%s]' "$label"; fi
+}
+status_line() {
+    printf '  '
+    status_label "$1"
+    printf '%s\n' "$2"
+}
+
 CONF=/etc/plex-firewall.conf
 CMD=/usr/local/sbin/plex-firewall
 DIR=/etc/plexinstaller
@@ -44,8 +67,8 @@ dependencies() {
     done
     if (( ${#missing[@]} || ${#damaged[@]} )); then
         apt-get update
-        if (( ${#missing[@]} )); then apt-get install -y --no-install-recommends "${missing[@]}"; printf '  [RESTORED] Firewall dependency: %s\n' "${missing[@]}"; fi
-        if (( ${#damaged[@]} )); then apt-get install -y --reinstall --no-install-recommends "${damaged[@]}"; printf '  [RESTORED] Firewall dependency files: %s\n' "${damaged[@]}"; fi
+        if (( ${#missing[@]} )); then apt-get install -y --no-install-recommends "${missing[@]}"; for pkg in "${missing[@]}"; do status_line RESTORED " Firewall dependency: $pkg"; done; fi
+        if (( ${#damaged[@]} )); then apt-get install -y --reinstall --no-install-recommends "${damaged[@]}"; for pkg in "${damaged[@]}"; do status_line RESTORED " Firewall dependency files: $pkg"; done; fi
     fi
     command -v nft >/dev/null && command -v python3 >/dev/null && command -v nano >/dev/null && command -v ip >/dev/null
 }
@@ -422,10 +445,10 @@ show_active_access() {
     local live
     printf '\n%s\n%s\n' 'CURRENT ACTIVE FIREWALL ACCESS' '=================================================='
     if live=$(nft -n list table inet "$TABLE" 2>/dev/null); then
-        echo "  [ON] Managed firewall is active."
+        status_line ON " Managed firewall is active."
         printf '%s\n' "$live" | summarize_firewall_access
     elif nft -n list ruleset >/dev/null 2>&1; then
-        echo "  [OFF] No managed firewall rules are active."
+        status_line OFF " No managed firewall rules are active."
     else
         die "Could not inspect the live firewall; no modification attempted."
         return 1
@@ -579,8 +602,10 @@ UNIT
     systemctl daemon-reload
     if [[ "${1:-}" == --no-configure ]]; then
         printf '\n%s\n%s\n' "FIREWALL CHANGE REPORT" "--------------------------------------------------"
-        printf '  [%s] Firewall manager\n  [%s] Firewall service\n  [%s] Firewall allowlist\n' "$manager_result" "$unit_result" "$config_result"
-        echo "  [PRESERVED] Existing live and saved firewall rules"
+        status_line "$manager_result" ' Firewall manager'
+        status_line "$unit_result" ' Firewall service'
+        status_line "$config_result" ' Firewall allowlist'
+        status_line PRESERVED " Existing live and saved firewall rules"
     fi
     echo "Firewall manager installed; existing rules are unchanged."
     if [[ "${1:-}" == --no-configure ]]; then echo "Advanced controls: sudo plex-firewall edit | preview | apply"; fi
@@ -674,7 +699,7 @@ ROLLBACK
     armed=1
     nft -f "$work/transaction.nft"
     printf '\n%s\n%s\n' "TEMPORARY FIREWALL ACTIVE" "=================================================="
-    echo "  [ON] Rules applied immediately; rollback timer armed (120 seconds)."
+    status_line ON " Rules applied immediately; rollback timer armed (120 seconds)."
     echo "  Test a NEW SSH connection and Plex access now."
     echo "  Do not confirm if either fails. Type KEEP within 90 seconds."
     read -r -t 90 -p 'Type KEEP to save the rules: ' answer || read_rc=$?
@@ -695,8 +720,8 @@ ROLLBACK
     armed=0
     flock -u 8
     printf '\n%s\n%s\n' "FIREWALL CONFIGURATION COMPLETE" "=================================================="
-    echo "  [ON] Rules are active and saved for reboot."
-    echo "  [OK] Managed firewall service enabled."
+    status_line ON " Rules are active and saved for reboot."
+    status_line OK " Managed firewall service enabled."
     echo "  Advanced settings: sudo plex-firewall edit"
 )
 uninstall_firewall() (
