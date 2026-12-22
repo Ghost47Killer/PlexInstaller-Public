@@ -1600,6 +1600,18 @@ verify_managed_ownership() {
     [[ "$(stat -c '%u:%a' "$BASE$CONF")" == '0:600' ]] || { fail "Expected root-owned NAS configuration (mode 600)."; return 1; }
 }
 
+# Match only the complete confirmation word, regardless of case or surrounding
+# whitespace (including CR from terminal paste). EOF or other input cancels.
+confirm_uninstall() {
+    local answer=
+    if IFS= read -r -p 'Type UNINSTALL to proceed: ' answer &&
+       [[ "${answer,,}" =~ ^[[:space:]]*uninstall[[:space:]]*$ ]]; then
+        return 0
+    fi
+    echo "Uninstall cancelled; nothing removed."
+    return 3
+}
+
 uninstall_managed() {
     local unit expected= actual plan path source_file key_file ref_rc=0
     # No automatic removal of an unrelated or manually maintained mount.
@@ -1752,9 +1764,7 @@ main() {
         verify_managed_ownership
         [[ -t 0 && -t 1 ]] || { fail "Uninstall requires an interactive terminal."; return 1; }
         echo "Uninstall stops Plex and removes the package and NAS manager (no purge). Back up your library before continuing. NAS media is not deleted."
-        local answer
-        read -r -p 'Type UNINSTALL to proceed: ' answer
-        if [[ "$answer" != UNINSTALL ]]; then echo "Uninstall cancelled; nothing removed."; return 3; fi
+        confirm_uninstall || return $?
         uninstall_managed
         return 0
     fi
