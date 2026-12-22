@@ -44,8 +44,8 @@ dependencies() {
     done
     if (( ${#missing[@]} || ${#damaged[@]} )); then
         apt-get update
-        if (( ${#missing[@]} )); then apt-get install -y --no-install-recommends "${missing[@]}"; fi
-        if (( ${#damaged[@]} )); then apt-get install -y --reinstall --no-install-recommends "${damaged[@]}"; fi
+        if (( ${#missing[@]} )); then apt-get install -y --no-install-recommends "${missing[@]}"; printf '  [RESTORED] Firewall dependency: %s\n' "${missing[@]}"; fi
+        if (( ${#damaged[@]} )); then apt-get install -y --reinstall --no-install-recommends "${damaged[@]}"; printf '  [RESTORED] Firewall dependency files: %s\n' "${damaged[@]}"; fi
     fi
     command -v nft >/dev/null && command -v python3 >/dev/null && command -v nano >/dev/null && command -v ip >/dev/null
 }
@@ -201,6 +201,36 @@ def add_address(net):
     allowed["ALLOW"].append(net)
     print(f"Added {net}.")
 
+def set_ssh_port(detected):
+    global port, port_index
+    if detected != port:
+        print(f"Automatically using detected SSH TCP port {detected} (previous firewall port {port}).")
+        print("Only the firewall rule is updated; SSH server settings are unchanged.")
+        port = detected
+        if port_index is None:
+            port_index = len(lines)
+            lines.append(f"SSH_PORT={port}")
+        else:
+            lines[port_index] = f"SSH_PORT={port}"
+    else:
+        print(f"Using detected SSH TCP port {port}.")
+
+def local_ssh_port():
+    # On a local console, use a single actual sshd listener if unambiguous.
+    try:
+        output = subprocess.check_output(["ss", "-H", "-ltnp"], text=True, timeout=5, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    ports = set()
+    for line in output.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) < 6 or '"sshd"' not in fields[5]:
+            continue
+        value = fields[3].rsplit(":", 1)[-1]
+        if value.isdecimal() and 1 <= int(value) <= 65535 and int(value) != 32400:
+            ports.add(int(value))
+    return next(iter(ports)) if len(ports) == 1 else None
+
 def offer(net, default=False):
     if shared_covered(net):
         print(f"{net} already allowed.")
@@ -226,22 +256,20 @@ try:
                     raise ValueError("Invalid SSH listener port")
                 net = ipaddress.ip_network(str(peer), strict=False)
                 print(f"Detected SSH client: {peer} (server port {ssh_port})")
-                if port != ssh_port:
-                    print(f"SSH detected on server TCP port {ssh_port}, but the saved firewall uses {port}.")
-                    print("Using the detected port updates the firewall allowlist, not the SSH server itself, and helps preserve this connection.")
-                if port != ssh_port and ask(f"Use detected SSH port {ssh_port} instead of {port} for approved addresses?", True):
-                    port = ssh_port
-                    if port_index is None:
-                        lines.append(f"SSH_PORT={port}")
-                    else:
-                        lines[port_index] = f"SSH_PORT={port}"
-                if port != ssh_port:
-                    print("Warning: the configured SSH port differs from this session. Correct it before applying.")
+                set_ssh_port(ssh_port)
                 candidates.append(("Current SSH client", net, True))
             except ValueError:
                 print("Could not validate the SSH client; enter the address manually.")
         else:
             print("No SSH client IP detected (console or missing SSH metadata).")
+            if port:
+                detected = local_ssh_port()
+                if detected is not None:
+                    set_ssh_port(detected)
+                else:
+                    print(f"No single SSH listener could be verified; retaining configured SSH port {port}.")
+            else:
+                print("Console-only configuration retained; SSH allowance remains disabled.")
         print(f"Allowed service ports: Plex TCP 32400" + (f", SSH TCP {port}" if port else "; SSH disabled"))
 
         try:
@@ -325,17 +353,48 @@ if updated != original:
 PY
 }
 
-configure_rules() {
-    require_host
-    safe_config
+prepare_allowlist() {
+    require_host || return 1
+    safe_config || return 1
     interactive_session || { die "Configure requires an interactive terminal."; return 1; }
-    suggest_allowlist
-    safe_config
+    suggest_allowlist || return $?
+    safe_config || return 1
     if ! render_rules "$CONF" >/dev/null; then
         echo "No firewall rules changed. Run configure again or use sudo plex-firewall edit." >&2
         return 1
     fi
-    apply_rules
+}
+retry_firewall_choice() {
+    local answer
+    while read -r -p 'Retry firewall configuration or skip? [R/S]: ' answer; do
+        case "${answer,,}" in
+            r|retry) return 0;;
+            s|skip) return 1;;
+            *) echo "Choose R to retry or S to skip.";;
+        esac
+    done
+    return 1
+}
+apply_once() {
+    # Run in a separate shell to preserve fail-fast behavior when status is
+    # captured. A rollback failure must never be treated as a safe retry.
+    bash "${BASH_SOURCE[0]}" apply-once
+}
+apply_with_retry() {
+    local mode="$1" rc
+    while true; do
+        if apply_once; then return 0; else rc=$?; fi
+        (( rc == 4 )) || return "$rc"
+        if ! retry_firewall_choice; then
+            echo "Firewall setup skipped. Previous live rules remain in place."
+            return 3
+        fi
+        if [[ "$mode" == configure ]]; then prepare_allowlist || return $?; fi
+    done
+}
+configure_rules() {
+    prepare_allowlist
+    apply_with_retry configure
 }
 edit_config() {
     require_host
@@ -349,11 +408,13 @@ configure_after_setup() {
         echo "Opening firewall allowlist configuration."
         # A separate invocation retains fail-fast semantics inside the applying
         # command; an optional firewall failure must not undo Plex installation.
-        if "$CMD" configure; then
-            echo "Firewall configuration finished."
-        else
-            echo "Firewall configuration did not complete. Review the output; configure later: sudo plex-firewall configure"
-        fi
+        local rc=0
+        "$CMD" configure || rc=$?
+        case "$rc" in
+            0) echo "Firewall configuration finished.";;
+            3) echo "Firewall configuration skipped; previous live rules retained.";;
+            *) echo "Firewall configuration did not complete. Review the output; configure later: sudo plex-firewall configure";;
+        esac
     else
         echo "Configure later: sudo plex-firewall configure"
     fi
@@ -361,10 +422,16 @@ configure_after_setup() {
 
 setup() {
     require_host
+    local manager_result=RESTORED unit_result=RESTORED config_result=CREATED
     dependencies
     [[ ! -L "$CONF" && ! -L "$DIR" && ! -L "$CMD" && ! -L "$UNIT" ]] || { die "Unexpected symlink in firewall installation path."; return 1; }
     if [[ -e "$CMD" ]] && ! grep -Fq "Optional host-only nftables firewall" "$CMD"; then die "An unrelated command exists at $CMD."; return 1; fi
     if [[ -e "$UNIT" ]] && ! grep -Fxq "ExecStart=/usr/local/sbin/plex-firewall boot" "$UNIT"; then die "Unrelated unit already exists."; return 1; fi
+    if [[ -f "$CMD" ]]; then
+        if cmp -s "${BASH_SOURCE[0]}" "$CMD" && [[ -x "$CMD" ]]; then manager_result=UNCHANGED; else manager_result=UPDATED; fi
+    fi
+    if [[ -f "$UNIT" ]]; then unit_result=UNCHANGED; fi
+    if [[ -f "$CONF" ]]; then config_result=PRESERVED; fi
     install -d -m 700 "$DIR"
     if [[ ! -e "$CONF" ]]; then
         cat > "$CONF" <<'CONFIG'
@@ -407,6 +474,11 @@ UNIT
         die "Existing unrelated $SERVICE; not replacing it."; return 1
     fi
     systemctl daemon-reload
+    if [[ "${1:-}" == --no-configure ]]; then
+        printf '\n%s\n%s\n' "FIREWALL CHANGE REPORT" "--------------------------------------------------"
+        printf '  [%s] Firewall manager\n  [%s] Firewall service\n  [%s] Firewall allowlist\n' "$manager_result" "$unit_result" "$config_result"
+        echo "  [PRESERVED] Existing live and saved firewall rules"
+    fi
     echo "Firewall manager installed; existing rules are unchanged."
     echo "Edit: sudo nano $CONF"
     echo "Preview: sudo plex-firewall preview"
@@ -436,7 +508,7 @@ apply_rules() (
     check_other_firewall
     exec 9>/run/lock/plexinstaller-firewall.lock
     flock -n 9 || { die "Another firewall change is running."; return 1; }
-    local work timer armed=0 persisted=0 enabled_before=no active_before=no answer
+    local work timer armed=0 persisted=0 enabled_before=no active_before=no answer read_rc=0 rollback_reason=
     work=$(mktemp -d /run/plex-firewall-XXXXXXXX)
     timer="plexinstaller-firewall-rollback-${work##*-}"
     if systemctl is-enabled --quiet "$SERVICE"; then enabled_before=yes; fi
@@ -456,6 +528,8 @@ apply_rules() (
             if ! bash "$work/rollback.sh" "$work"; then
                 echo "ERROR: Firewall rollback failed. Use the VM console and inspect nft list ruleset." >&2
                 rc=1
+            elif [[ -n "$rollback_reason" ]]; then
+                printf '\n%s\n%s\n' "$rollback_reason" "Previous firewall settings restored. No permanent firewall rules were saved."
             fi
         fi
         systemctl stop "$timer.timer" >/dev/null 2>&1 || true
@@ -497,9 +571,11 @@ ROLLBACK
     armed=1
     nft -f "$work/transaction.nft"
     echo "Test a NEW SSH connection and Plex access now. Do not confirm if either fails."
-    if ! read -r -t 90 -p 'Type KEEP to save the rules: ' answer || [[ "$answer" != KEEP ]]; then
-        echo "Rules not confirmed; restoring previous firewall."
-        return 1
+    read -r -t 90 -p 'Type KEEP to save the rules: ' answer || read_rc=$?
+    if (( read_rc != 0 )) || [[ "$answer" != KEEP ]]; then
+        if (( read_rc > 128 )); then rollback_reason="No confirmation received before the timeout."
+        else rollback_reason="No valid confirmation received."; fi
+        return 4
     fi
     exec 8>"$work/lock"
     flock 8
@@ -550,7 +626,8 @@ main() {
         configure) configure_rules;;
         edit) edit_config;;
         preview) require_host; safe_config; render_rules "$CONF";;
-        apply) apply_rules;;
+        apply) apply_with_retry direct;;
+        apply-once) apply_rules;;
         status) require_host; nft list table inet "$TABLE";;
         disable) require_host; systemctl disable --now "$SERVICE"; deactivate; echo "Managed rules disabled; configuration retained.";;
         boot) boot;;
