@@ -35,12 +35,65 @@ if [[ "${1:-}" != worker ]]; then
     result=$(printf 'cancel\n' | script -qec "bash -c 'source \"$script\"; confirm_uninstall </dev/tty || exit \$?' </dev/null" /dev/null) && exit 1 || test "$?" = 3
     grep -q 'Uninstall cancelled' <<< "$result"
     echo "PASS: interactive terminal confirmation via /dev/tty with redirected stdin, invalid or blank input retries and explicit cancel exits"
+    # Wait for the real Readline prompt before sending editing keys. This
+    # catches terminal erase mismatches that pre-fed stdin cannot reproduce.
+    python3 - "$script" <<'PY'
+import errno, os, pty, select, sys, time
+script = sys.argv[1]
+for keys in (b"uninstalX\x08l\n", b"uninstalX\x7fl\n", b"uninstalX\x1b[D\x1b[3~l\n"):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm"
+        os.execlp("bash", "bash", "-c", 'source "$1"; confirm_uninstall </dev/tty && echo CONFIRMATION_ACCEPTED', "fixture", script)
+    out = b""
+    sent = False
+    end = time.monotonic() + 5
+    try:
+        while time.monotonic() < end:
+            if not select.select([fd], [], [], 0.15)[0]:
+                continue
+            try:
+                data = os.read(fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not data:
+                break
+            out += data
+            if not sent and b"Type UNINSTALL" in out:
+                os.write(fd, keys)
+                sent = True
+    finally:
+        os.close(fd)
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
+        os.waitpid(pid, 0)
+    assert sent and b"CONFIRMATION_ACCEPTED" in out, repr(out)
+print("PASS: real terminal Backspace, DEL and cursor Delete corrections accepted")
+PY
 
-    for scenario in fresh upgrade rollback fresh-rollback package-failure uninstall uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
+    (
+        source "$script"
+        confirm_plex_data_reset <<< $'Y\ndelete'
+        confirm_plex_data_reset <<< $'y\nDELETE'
+        confirm_plex_data_reset <<< $'y\nwrong\ndeLeTe'
+        if confirm_plex_data_reset <<< ""; then exit 1; fi
+        if confirm_plex_data_reset <<< N; then exit 1; fi
+        if confirm_plex_data_reset <<< $'y\ncancel'; then exit 1; fi
+        if confirm_plex_data_reset <<< $'y\n'; then exit 1; fi
+    )
+    echo "PASS: local Plex data deletion requires explicit second confirmation; default keeps data"
+
+    for scenario in fresh upgrade upgrade-removals upgrade-removals-blocked upgrade-protect-plex upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
-        bash "$0" worker "$fixture" "$scenario" || rc=$?
+        if [[ "$scenario" == upgrade-removals ]]; then
+            script -qec "bash '$0' worker '$fixture' '$scenario'" /dev/null || rc=$?
+        else bash "$0" worker "$fixture" "$scenario" || rc=$?; fi
         case "$scenario" in
             fresh)
                 test "$rc" = 0
@@ -53,15 +106,18 @@ if [[ "${1:-}" != worker ]]; then
                 test ! -e "$fixture/etc/systemd/system/plexmediaserver.service"
                 grep -qx 'active=0' "$fixture/state/plexmediaserver.service"
                 ;;
-            upgrade)
+            upgrade|upgrade-removals)
                 test "$rc" = 0
                 cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
                 grep -qx 'VERSION=1.5' "$fixture/usr/local/sbin/plex-nas"
-                test ! -e "$fixture/apt-called"
+                test -e "$fixture/apt-called"
+                test -e "$fixture/apt-upgraded"
+                grep -Fq '[UPDATED] plexmediaserver (1.0 -> 2.0)' "$fixture/change-report"
+                if [[ "$scenario" == upgrade-removals ]]; then grep -Fq '[REMOVED] obsolete-package (1.0)' "$fixture/change-report"; fi
                 grep -qx 'active=1' "$fixture/state/plexmediaserver.service"
                 grep -qx 'active=1' "$fixture/state/plex-nas.timer"
                 ;;
-            rollback)
+            rollback|upgrade-removals-blocked|upgrade-protect-plex|upgrade-apt-failure|upgrade-refresh-failure)
                 test "$rc" != 0
                 cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
                 grep -qx 'old manager' "$fixture/usr/local/sbin/plex-nas"
@@ -113,7 +169,7 @@ if [[ "${1:-}" != worker ]]; then
                 test ! -e "$fixture/apt-called"
                 test -f "$fixture/var/lib/plexmediaserver/library"
                 ;;
-            uninstall)
+            uninstall|uninstall-reset)
                 test "$rc" = 0
                 test ! -e "$fixture/package-installed"
                 test ! -e "$fixture/etc/plex-nas.conf"
@@ -122,10 +178,13 @@ if [[ "${1:-}" != worker ]]; then
                 test ! -e "$fixture/mounted"
                 test -f "$fixture/var/lib/plexmediaserver/library"
                 test -f "$fixture/media-sentinel"
+                if [[ "$scenario" == uninstall-reset ]]; then
+                    test ! -e "$fixture/var/lib/plexmediaserver/Library/Application Support/Plex Media Server"
+                else test -f "$fixture/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Preferences.xml"; fi
                 test -f "$fixture/apt-removed"
                 test -n "$(find "$fixture/root/plex-nas-backups" -name plex-nas.conf -print -quit)"
                 ;;
-            uninstall-busy|uninstall-foreign|uninstall-dependency)
+            uninstall-busy|uninstall-foreign|uninstall-dependency|uninstall-reset-symlink|uninstall-reset-mounted|uninstall-reset-network)
                 test "$rc" != 0
                 test -e "$fixture/package-installed"
                 test -f "$fixture/etc/plex-nas.conf"
@@ -133,6 +192,9 @@ if [[ "${1:-}" != worker ]]; then
                 test -f "$fixture/mounted"
                 test ! -e "$fixture/apt-removed"
                 test -f "$fixture/var/lib/plexmediaserver/library"
+                if [[ "$scenario" == uninstall-reset-* ]]; then
+                    test -f "$fixture/var/lib/plexmediaserver/Library/Application Support/Plex Media Server/Preferences.xml"
+                fi
                 grep -qx 'active=1' "$fixture/state/plexmediaserver.service"
                 ;;
             uninstall-apt-failure)
@@ -166,13 +228,17 @@ state_file() { printf '%s/state/%s' "$BASE" "$1"; }
 write_state() { printf 'active=%s\nenabled=%s\n' "$2" "$3" > "$(state_file "$1")"; }
 for unit in "${UNITS[@]}"; do write_state "$unit" 0 disabled; done
 case "$scenario" in
-    upgrade|rollback)
+    upgrade*|rollback)
         MODE=upgrade
         printf 'ENABLED=yes\nNAS_IP=fixture.invalid\nNAS_USER=fixture\nNAS_PASSWORD=fixture-secret\nNAS_SHARE=media\n' > "$BASE$CONF"
         cp "$BASE$CONF" "$BASE/original-config"
         printf 'old manager\n' > "$BASE$MANAGER"
         printf 'old service\n' > "$BASE/etc/systemd/system/plex-nas.service"
         printf 'old timer\n' > "$BASE/etc/systemd/system/plex-nas.timer"
+        mkdir -p "$BASE/etc/apt/sources.list.d" "$BASE/etc/apt/keyrings" "$BASE/usr/lib/plexmediaserver" "$BASE/usr/lib/systemd/system"
+        printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/plexmediaserver.v2.gpg] https://repo.plex.tv/deb/ public main' > "$BASE/etc/apt/sources.list.d/plex.list"
+        touch "$BASE/etc/apt/keyrings/plexmediaserver.v2.gpg" "$BASE/package-installed" "$BASE/usr/lib/systemd/system/plexmediaserver.service" "$BASE/usr/lib/plexmediaserver/Plex Media Server"
+        chmod 755 "$BASE/usr/lib/plexmediaserver/Plex Media Server"
         write_state plex-nas.timer 1 enabled
         write_state plexmediaserver.service 1 disabled
         ;;
@@ -205,9 +271,35 @@ systemctl() {
 package_installed() { [[ -f "$BASE/package-installed" ]]; }
 dependency_present() { [[ "$1" != cifs-utils || ! -e "$BASE/dependency-missing" ]]; }
 dependency_healthy() { dependency_present "$1"; }
+dpkg-query() {
+    local version=1.0
+    [[ ! -f "$BASE/apt-upgraded" ]] || version=2.0
+    if [[ "$*" == *'${binary:Package}'* ]]; then
+        printf '%s\t%s\tinstalled\n' plexmediaserver "$version" curl "$version"
+        if [[ "$scenario" == upgrade-removals && ! -f "$BASE/apt-upgraded" ]]; then printf 'obsolete-package\t1.0\tinstalled\n'; fi
+    elif [[ "${*: -1}" == plexmediaserver ]]; then printf '%s' "$version"
+    else return 1; fi
+}
+apt-cache() { if [[ "$MODE" == install && ! -f "$BASE/apt-upgraded" ]]; then printf '  Installed: 1.0\n  Candidate: 1.0\n'; else printf '  Installed: 2.0\n  Candidate: 2.0\n'; fi; }
+guest_upgrade_interactive() { [[ "$scenario" == upgrade-removals ]]; }
 apt-get() {
     touch "$BASE/apt-called"
-    if [[ "$*" == '-s -o APT::Get::AutomaticRemove=false remove plexmediaserver' ]]; then
+    if [[ "$*" == 'update --error-on=any' && "$scenario" == upgrade-refresh-failure ]]; then
+        return 100
+    elif [[ "$*" == '-s dist-upgrade' ]]; then
+        printf 'Inst plexmediaserver [1.0] (2.0)\n'
+        case "$scenario" in
+            upgrade-removals|upgrade-removals-blocked) printf 'Remv obsolete-package [1.0]\n';;
+            upgrade-protect-plex) printf 'Remv plexmediaserver [1.0]\n';;
+        esac
+    elif [[ "${*: -1}" == dist-upgrade ]]; then
+        [[ -f "$BASE$INSTALL_GUARD" ]] || return 102
+        if [[ "$scenario" == upgrade-removals ]]; then
+            [[ "$*" != *--no-remove* && "$*" != *' -y '* ]] || return 103
+        else [[ "$*" == *--no-remove* ]] || return 103; fi
+        [[ "$scenario" != upgrade-apt-failure ]] || return 100
+        touch "$BASE/apt-upgraded"
+    elif [[ "$*" == '-s -o APT::Get::AutomaticRemove=false remove plexmediaserver' ]]; then
         printf 'Remv plexmediaserver [1.0]\n'
         if [[ "$scenario" == uninstall-dependency ]]; then printf 'Remv unrelated-package [1.0]\n'; fi
         return 0
@@ -246,6 +338,10 @@ gpg() {
 id() { [[ "$1" == plex ]]; }
 chown() { [[ "${*: -1}" == "$BASE"/* ]]; }
 findmnt() {
+    if [[ "$*" == "-n -T $BASE$PLEX_DATA_PATH -o FSTYPE" ]]; then
+        if [[ "$scenario" == uninstall-reset-network ]]; then echo cifs; else echo ext4; fi
+        return 0
+    fi
     [[ -f "$BASE/mounted" ]] || return 1
     if [[ "$*" == *'-o SOURCE'* ]]; then cat "$BASE/mounted"; fi
     return 0
@@ -286,6 +382,20 @@ if [[ "$scenario" == uninstall* ]]; then
     : > "$BASE/etc/fstab"
     : > "$BASE/etc/apt/sources.list"
     touch "$BASE/package-installed" "$BASE/var/lib/plexmediaserver/library" "$BASE/media-sentinel"
+    mkdir -p "$BASE$PLEX_DATA_PATH"
+    touch "$BASE$PLEX_DATA_PATH/Preferences.xml"
+    if [[ "$scenario" == uninstall-reset* ]]; then REMOVE_PLEX_DATA=1; fi
+    if [[ "$scenario" == uninstall-reset-symlink ]]; then
+        mv "$BASE$PLEX_DATA_PATH" "$BASE/mock-nas"
+        ln -s "$BASE/mock-nas" "$BASE$PLEX_DATA_PATH"
+    fi
+    plex_mountinfo() {
+        if [[ "$scenario" == uninstall-reset-mounted ]]; then
+            local escaped="${BASE}${PLEX_DATA_PATH}/nested"
+            escaped="${escaped// /\\040}"
+            printf '10 9 0:1 / %s rw - ext4 /dev/test rw\n' "$escaped"
+        else printf '10 9 0:1 / / rw - ext4 /dev/test rw\n'; fi
+    }
     printf '%s\n' '//fixture.invalid/media' > "$BASE/mounted"
     if [[ "$scenario" == uninstall-foreign ]]; then printf '%s\n' '//unrelated/share' > "$BASE/mounted"; fi
     write_state plex-nas.timer 1 enabled
