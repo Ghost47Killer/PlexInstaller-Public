@@ -2,12 +2,12 @@
 # Download the audited installer only after preparing TLS/download dependencies.
 set -euo pipefail
 umask 077
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/841e7a1348643349afd702064e262143ce12005d/install.sh'
-FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/d3cc7524db2b07214fbd76c6a12a0ca48993e9a3/firewall.sh'
-FIREWALL_SHA256='ba3338ec14b401b7a1008ff92a7b3fbd537676c8fef5e3d5fb5a3bb68b7d9f31'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/11a75f2e3b2bc74eedfd6299943a85f1db8660fb/install.sh'
+FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/62e70e9ba2ddbb1f55ab720fbbeb604020ea8b84/firewall.sh'
+FIREWALL_SHA256='e256cee0e7bb242216965c1580d3e80c49853347306b134cabbd1b3bdc5a52d7'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='d73cc31e280accd26aa53c899005f3112e3b935c78c2f1bfcee69a88ee5431cd'
+INSTALL_SHA256='605928303ca8de3cd87bf44bd68eebbf0428e1c221b28aa5f8438753bd2e34d0'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
@@ -164,7 +164,7 @@ download_and_run() (
     trap 'rm -rf -- "$work"' EXIT
     if [[ "$mode" == --reconfigure && " $* " != *' --no-configure '* ]]; then
         local answer
-        if ! online_interactive || ! read -r -p 'Reconfigure NAS storage? [y/N] ' answer || [[ "$answer" != y && "$answer" != Y ]]; then
+        if ! online_interactive || ! read -r -p 'Reconfigure NAS storage? [Y/n] ' answer || [[ -n "$answer" && "${answer,,}" != y && "${answer,,}" != yes ]]; then
             args+=(--no-configure)
         fi
     fi
@@ -175,7 +175,7 @@ download_and_run() (
     (( rc == 0 )) || return "$rc"
     if [[ "$mode" == --uninstall ]]; then
         if ! firewall_present; then return 0; fi
-        select_firewall 'Remove the managed firewall too (stops its inbound filtering)? [y/N] ' no
+        select_firewall 'Remove the managed firewall too (stops its inbound filtering)? [Y/n] ' yes
         firewall_action=(uninstall)
     elif [[ "$mode" == --repair ]]; then
         if firewall_footprint && [[ "$FIREWALL_CHOICE" != no ]]; then
@@ -192,9 +192,9 @@ download_and_run() (
         echo
         echo 'Plex setup complete. Optional firewall setup follows.'
         if [[ "$mode" == --reconfigure ]] && firewall_present; then
-            select_firewall 'Reconfigure the existing Plex firewall? [y/N] '
+            select_firewall 'Reconfigure the existing Plex firewall? [Y/n] '
         else
-            select_firewall 'Install and configure the optional Plex firewall? [y/N] '
+            select_firewall 'Install and configure the optional Plex firewall? [Y/n] '
         fi
         firewall_action=(setup)
     fi
@@ -213,7 +213,7 @@ download_and_run() (
 
 online_interactive() { [[ -t 0 && -t 1 ]]; }
 select_firewall() {
-    local answer prompt="${1:-Install and configure the optional Plex firewall? [y/N] }" default="${2:-no}"
+    local answer prompt="${1:-Install and configure the optional Plex firewall? [Y/n] }" default="${2:-yes}"
     case "$FIREWALL_CHOICE" in
         yes) WITH_FIREWALL=1;;
         no) WITH_FIREWALL=0;;
