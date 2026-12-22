@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# Optional host-only nftables firewall. Setup does not activate rules.
+set -Eeuo pipefail
+umask 077
+CONF=/etc/plex-firewall.conf
+CMD=/usr/local/sbin/plex-firewall
+DIR=/etc/plexinstaller
+RULES=$DIR/firewall.nft
+SERVICE=plexinstaller-firewall.service
+UNIT=/etc/systemd/system/$SERVICE
+TABLE=plexinstaller
+
+die() { echo "ERROR: $*" >&2; return 1; }
+usage() {
+    cat <<'HELP'
+Plex firewall manager
+  sudo bash firewall.sh setup            Install manager and editable configuration
+  sudo plex-firewall preview             Validate and display the rules
+  sudo plex-firewall apply               Apply with timed rollback and confirmation
+  sudo plex-firewall status              Display active managed rules
+  sudo plex-firewall disable             Disable only the managed firewall
+  Configuration: /etc/plex-firewall.conf
+HELP
+}
+require_host() {
+    [[ $EUID == 0 ]] || { die "Run using sudo."; return 1; }
+    grep -qx 'ID=debian' /etc/os-release || { die "Debian is required."; return 1; }
+    [[ "$(ps -p 1 -o comm=)" == systemd ]] || { die "Run on a booted systemd VM."; return 1; }
+}
+dependencies() {
+    if ! command -v nft >/dev/null || ! command -v python3 >/dev/null; then
+        apt-get update
+        apt-get install -y --no-install-recommends nftables python3
+    fi
+    command -v nft >/dev/null && command -v python3 >/dev/null
+}
+safe_config() {
+    [[ -f "$CONF" && ! -L "$CONF" && "$(stat -c %u "$CONF")" = 0 ]] || { die "Expected a regular root-owned $CONF."; return 1; }
+    [[ -z "$(find "$CONF" -maxdepth 0 -perm /022 -print)" ]] || { die "$CONF must not be writable by other users."; return 1; }
+}
+render_rules() {
+    python3 - "$1" "${SSH_CONNECTION:-}" <<'PY'
+import ipaddress, sys
+from pathlib import Path
+try:
+    plex, ssh, port = [], [], 22
+    port_seen = False
+    for no, raw in enumerate(Path(sys.argv[1]).read_text().splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep:
+            raise ValueError(f"line {no}: expected KEY=value")
+        if key == "SSH_PORT":
+            if port_seen or not value.isdecimal() or not 0 <= int(value) <= 65535:
+                raise ValueError(f"line {no}: one SSH_PORT from 0 to 65535 required")
+            port, port_seen = int(value), True
+        elif key in ("PLEX_ALLOW", "SSH_ALLOW"):
+            net = ipaddress.ip_network(value, strict=False)
+            if net.prefixlen == 0:
+                raise ValueError(f"line {no}: unrestricted /0 allowlists are not permitted")
+            (plex if key == "PLEX_ALLOW" else ssh).append(net)
+        else:
+            raise ValueError(f"line {no}: unknown setting {key}")
+    if not plex:
+        raise ValueError("Add at least one PLEX_ALLOW address or CIDR")
+    if port and not ssh:
+        raise ValueError("Add SSH_ALLOW addresses or set SSH_PORT=0 explicitly for console-only use")
+    if not port and ssh:
+        raise ValueError("Remove SSH_ALLOW entries when SSH_PORT=0")
+    if port == 32400:
+        raise ValueError("The SSH port must differ from the Plex port")
+    if sys.argv[2]:
+        fields = sys.argv[2].split()
+        if len(fields) != 4:
+            raise ValueError("Cannot validate current SSH session")
+        peer = ipaddress.ip_address(fields[0])
+        if port != int(fields[3]) or not any(peer.version == n.version and peer in n for n in ssh):
+            raise ValueError("Current SSH connection is not covered by SSH_ALLOW and SSH_PORT")
+    print("""table inet plexinstaller {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        iifname "lo" accept
+        ct state invalid drop
+        ct state established,related accept
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        udp sport 67 udp dport 68 accept
+        ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept""")
+    for nets, listener in ((plex, 32400), (ssh, port)):
+        for family, label in ((4, "ip"), (6, "ip6")):
+            normalized = sorted({str(n) for n in nets if n.version == family})
+            if normalized:
+                print(f"        {label} saddr {{ {', '.join(normalized)} }} tcp dport {listener} accept")
+    print("    }\n}")
+except (ValueError, OSError) as exc:
+    print(f"Invalid firewall configuration: {exc}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+check_other_firewall() {
+    local svc state tool
+    for svc in nftables.service ufw.service firewalld.service; do
+        if systemctl is-active --quiet "$svc"; then die "$svc is active; integrate rules with the existing firewall instead."; return 1; fi
+        state=$(systemctl is-enabled "$svc" 2>/dev/null || true)
+        if [[ "$state" == enabled* ]]; then die "$svc is enabled; review it before using this manager."; return 1; fi
+    done
+    nft -j list ruleset | python3 -c 'import json,sys; data=json.load(sys.stdin); bad=[x["table"] for x in data["nftables"] if "table" in x and (x["table"]["family"],x["table"]["name"]) != ("inet","plexinstaller")]; sys.exit("Existing nftables tables detected; no rules changed.") if bad else None' || return 1
+    for tool in iptables-legacy-save ip6tables-legacy-save; do
+        if command -v "$tool" >/dev/null; then
+            local legacy
+            legacy=$("$tool") || return 1
+            if grep -Eq '^-A |^:[^ ]+ (DROP|REJECT) ' <<<"$legacy"; then die "Existing legacy firewall rules detected."; return 1; fi
+        fi
+    done
+}
+setup() {
+    require_host
+    dependencies
+    [[ ! -L "$CONF" && ! -L "$DIR" && ! -L "$CMD" && ! -L "$UNIT" ]] || { die "Unexpected symlink in firewall installation path."; return 1; }
+    if [[ -e "$CMD" ]] && ! grep -Fq "Optional host-only nftables firewall" "$CMD"; then die "An unrelated command exists at $CMD."; return 1; fi
+    if [[ -e "$UNIT" ]] && ! grep -Fxq "ExecStart=/usr/local/sbin/plex-firewall boot" "$UNIT"; then die "Unrelated unit already exists."; return 1; fi
+    install -d -m 700 "$DIR"
+    if [[ ! -e "$CONF" ]]; then
+        cat > "$CONF" <<'CONFIG'
+# PlexInstaller firewall — edit with sudo nano /etc/plex-firewall.conf
+# One IP address or CIDR per line. Remove # and replace the examples.
+# Plex clients (repeat as needed):
+# PLEX_ALLOW=192.0.2.0/24
+# PLEX_ALLOW=2001:db8:1::/64
+
+# SSH management (repeat as needed; use your actual admin IP/subnet):
+SSH_PORT=22
+# SSH_ALLOW=198.51.100.25/32
+# SSH_ALLOW=2001:db8:2::25/128
+# SSH_PORT=0 is console-only; remove SSH_ALLOW entries if used.
+CONFIG
+        chmod 600 "$CONF"
+    fi
+    safe_config
+    if [[ "$(readlink -f "${BASH_SOURCE[0]}")" != "$CMD" ]]; then install -m 755 "${BASH_SOURCE[0]}" "$CMD"; fi
+    if [[ ! -e "$UNIT" ]]; then
+        cat > "$UNIT" <<'UNIT'
+[Unit]
+Description=PlexInstaller managed host firewall
+Wants=network-pre.target
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/plex-firewall boot
+ExecStop=/usr/local/sbin/plex-firewall deactivate
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+        chmod 644 "$UNIT"
+    elif ! grep -Fxq 'ExecStart=/usr/local/sbin/plex-firewall boot' "$UNIT"; then
+        die "Existing unrelated $SERVICE; not replacing it."; return 1
+    fi
+    systemctl daemon-reload
+    echo "Firewall manager installed; existing rules are unchanged."
+    echo "Edit: sudo nano $CONF"
+    echo "Preview: sudo plex-firewall preview"
+    echo "Apply: sudo plex-firewall apply"
+}
+deactivate() {
+    [[ -f "$RULES" && -f "$UNIT" ]] || { die "No managed firewall configuration."; return 1; }
+    if nft list table inet "$TABLE" >/dev/null 2>&1; then nft delete table inet "$TABLE"; fi
+}
+boot() {
+    require_host
+    [[ -f "$RULES" && ! -L "$RULES" ]] || { die "No confirmed firewall rules."; return 1; }
+    check_other_firewall
+    if ! nft list table inet "$TABLE" >/dev/null 2>&1; then nft -f "$RULES"; fi
+}
+apply_rules() (
+    require_host
+    safe_config
+    [[ -f "$UNIT" && -x "$CMD" && -d "$DIR" ]] || { die "Run firewall.sh setup first."; return 1; }
+    [[ -t 0 && -t 1 ]] || { die "Apply requires an interactive console or SSH session."; return 1; }
+    check_other_firewall
+    exec 9>/run/lock/plexinstaller-firewall.lock
+    flock -n 9 || { die "Another firewall change is running."; return 1; }
+    local work timer armed=0 persisted=0 enabled_before=no active_before=no answer
+    work=$(mktemp -d /run/plex-firewall-XXXXXXXX)
+    timer="plexinstaller-firewall-rollback-${work##*-}"
+    if systemctl is-enabled --quiet "$SERVICE"; then enabled_before=yes; fi
+    if systemctl is-active --quiet "$SERVICE"; then active_before=yes; fi
+    cleanup() {
+        local rc=$?
+        trap - EXIT INT TERM
+        set +e
+        flock -u 8 2>/dev/null || true
+        if (( armed )); then
+            if (( persisted )); then
+                if [[ "$enabled_before" == no ]]; then systemctl disable "$SERVICE" >/dev/null 2>&1; fi
+                if [[ "$active_before" == no ]]; then systemctl stop "$SERVICE" >/dev/null 2>&1; fi
+                if [[ -f "$work/previous-persistent" ]]; then cp -p "$work/previous-persistent" "$RULES" || rc=1; else rm -f "$RULES" || rc=1; fi
+                rm -f "$DIR/.firewall-new"
+            fi
+            if ! bash "$work/rollback.sh" "$work"; then
+                echo "ERROR: Firewall rollback failed. Use the VM console and inspect nft list ruleset." >&2
+                rc=1
+            fi
+        fi
+        systemctl stop "$timer.timer" >/dev/null 2>&1 || true
+        systemctl stop "$timer.service" >/dev/null 2>&1 || true
+        rm -rf -- "$work"
+        exit "$rc"
+    }
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    render_rules "$CONF" > "$work/new.nft"
+    cat "$work/new.nft"
+    if nft list table inet "$TABLE" > "$work/previous-live" 2>/dev/null; then
+        [[ -f "$RULES" ]] || { die "An unrecognized table named $TABLE exists."; return 1; }
+        printf 'delete table inet %s\n' "$TABLE" > "$work/transaction.nft"
+    else
+        rm -f "$work/previous-live"
+        : > "$work/transaction.nft"
+    fi
+    [[ ! -e "$RULES" ]] || cp -p "$RULES" "$work/previous-persistent"
+    cat "$work/new.nft" >> "$work/transaction.nft"
+    nft --check -f "$work/transaction.nft"
+    echo "Only incoming traffic is filtered. Open a second SSH session and test Plex after applying."
+    read -r -p 'Apply these rules with a 120-second rollback timer? [y/N] ' answer
+    [[ "$answer" == y || "$answer" == Y ]] || return 0
+    cat > "$work/rollback.sh" <<'ROLLBACK'
+#!/usr/bin/env bash
+set -euo pipefail
+w=$1
+exec 8>"$w/lock"
+flock 8
+[[ ! -e "$w/confirmed" && ! -e "$w/rolled-back" ]] || exit 0
+: > "$w/restore.nft"
+if nft list table inet plexinstaller >/dev/null 2>&1; then echo 'delete table inet plexinstaller' > "$w/restore.nft"; fi
+if [[ -f "$w/previous-live" ]]; then cat "$w/previous-live" >> "$w/restore.nft"; fi
+if [[ -s "$w/restore.nft" ]]; then nft -f "$w/restore.nft"; fi
+touch "$w/rolled-back"
+ROLLBACK
+    systemd-run --unit="$timer" --on-active=120s --timer-property=AccuracySec=1s /bin/bash "$work/rollback.sh" "$work"
+    armed=1
+    nft -f "$work/transaction.nft"
+    echo "Test a NEW SSH connection and Plex access now. Do not confirm if either fails."
+    if ! read -r -t 90 -p 'Type KEEP to save the rules: ' answer || [[ "$answer" != KEEP ]]; then
+        echo "Rules not confirmed; restoring previous firewall."
+        return 1
+    fi
+    exec 8>"$work/lock"
+    flock 8
+    if [[ -e "$work/rolled-back" ]] || ! nft list table inet "$TABLE" >/dev/null 2>&1; then flock -u 8; die "Rollback already occurred; retry from console."; return 1; fi
+    persisted=1
+    install -m 600 "$work/new.nft" "$DIR/.firewall-new"
+    mv -fT "$DIR/.firewall-new" "$RULES"
+    # The unit recognizes the live table and does not duplicate rules.
+    if ! systemctl enable --now "$SERVICE"; then flock -u 8; die "Could not persist the firewall."; return 1; fi
+    touch "$work/confirmed"
+    armed=0
+    flock -u 8
+    echo "Firewall applied and saved for reboot. Edit $CONF to change the allowlist."
+)
+main() {
+    case "${1:-help}" in
+        setup) setup;;
+        preview) require_host; safe_config; render_rules "$CONF";;
+        apply) apply_rules;;
+        status) require_host; nft list table inet "$TABLE";;
+        disable) require_host; systemctl disable --now "$SERVICE"; deactivate; echo "Managed rules disabled; configuration retained.";;
+        boot) boot;;
+        deactivate) require_host; deactivate;;
+        -h|--help|help) usage;;
+        *) usage; return 2;;
+    esac
+}
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; fi
