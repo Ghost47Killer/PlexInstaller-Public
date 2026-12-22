@@ -25,12 +25,12 @@ status_line() {
     printf '%s\n' "$2"
 }
 
-INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/64be8ce65690ff11a7f89579528e966b50a294e3/install.sh'
+INSTALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/18d4c107c4e7c25b46c0b48c6c34765519b39dbd/install.sh'
 FIREWALL_URL='https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/b7a635bdc742f4fa34f3a5cd4ac4972c78687cfb/firewall.sh'
 FIREWALL_SHA256='bcb2262fcd7a16d5c6ae8ff674b53f12a3b436078126b74e4e5665d984bf2aa1'
 WITH_FIREWALL=0
 FIREWALL_CHOICE=ask
-INSTALL_SHA256='f86521929e9a22976c11a3b4de3956d1e72132672be65bd0421c3e9daebfed67'
+INSTALL_SHA256='36246af8eecdd9ce0413a24d29fad3b12a2cb40b80d13500c530a22a951226c3'
 
 download_dependencies() {
     if ! command -v curl >/dev/null ||
