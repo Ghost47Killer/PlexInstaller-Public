@@ -2,11 +2,11 @@
 
 A one-time installer for native Plex Media Server on Debian with optional NAS recovery and a host firewall. Uses the official signed Plex APT repository and does not change router, hypervisor, or network-interface configuration.
 
-**v1.5 candidate** — initial Debian installation reported working. NAS recovery and firewall acceptance remain pending.
+The command below installs the pinned build. Candidate changes require separate distribution approval.
 
 ## Install
 
-Run this command from a normal sudo-enabled user (not a root login) on a disposable Debian VM. The script installs dependencies first and verifies the downloaded installer.
+Run this command from a normal sudo-enabled user on a disposable Debian VM running systemd. The script installs dependencies first and verifies the downloaded installer.
 
 <!-- Keep this installer command identical to docs/INSTALLATION.md. -->
 ```bash
@@ -31,7 +31,7 @@ Run this command from a normal sudo-enabled user (not a root login) on a disposa
 )
 ```
 
-On a new VM, the script automatically updates Debian, then installs the current public Plex release and its dependencies. If PlexInstaller is already installed, it checks installed components and offers **Update / Repair**, **Reconfigure**, **Uninstall**, **Reset Plex**, or **Exit**. Update / Repair automatically upgrades the Debian guest and Plex, then returns to the menu. Reconfigure and Reset Plex also return to the menu. Reset Plex erases the local server data without uninstalling the application or changing NAS and firewall settings. Uninstall retains local data by default. NAS configuration can be skipped. Optional firewall setup is offered at the end (default Yes). The wizard shows your SSH client and active IPv4 networks together for bulk or individual approval.
+On a new VM, setup upgrades Debian packages and installs Plex. NAS and firewall setup are optional. Rerun the command for **Update / Repair**, **Reconfigure**, **Uninstall** or **Reset Plex**. Update / Repair includes a Debian package upgrade. Uninstall retains local data by default. Reset permanently removes the local Plex library database and server settings.
 
 ## Documentation
 
@@ -43,3 +43,4 @@ On a new VM, the script automatically updates Debian, then installs the current 
 | [Maintenance](docs/MAINTENANCE.md) | Plex package updates and security recommendations. |
 | [Verification](docs/VERIFICATION.md) | Local tests and live acceptance checklist. |
 
+| [Recovery and troubleshooting](docs/RECOVERY.md) | Failed checks, interrupted setup and data protection. |
