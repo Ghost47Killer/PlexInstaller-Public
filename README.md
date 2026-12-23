@@ -42,5 +42,4 @@ On a new VM, setup upgrades Debian packages and installs Plex. NAS and firewall 
 | [Firewall](docs/FIREWALL.md) | Allowed IPs, preview, apply, and rollback. |
 | [Maintenance](docs/MAINTENANCE.md) | Plex package updates and security recommendations. |
 | [Verification](docs/VERIFICATION.md) | Local tests and live acceptance checklist. |
-
 | [Recovery and troubleshooting](docs/RECOVERY.md) | Failed checks, interrupted setup and data protection. |
