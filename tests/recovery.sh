@@ -86,6 +86,7 @@ mount_options=ro,nodev,noexec
 if real_verify_mount; then echo "Unsafe mount wrongly accepted"; exit 1; fi
 mount_options=ro,nosuid,nodev,noexec
 assert real_verify_mount
+if (timeout() { return 1; }; real_verify_mount); then echo "Unreadable mount accepted"; exit 1; fi
 # Unsafe mount bypasses grace: no Plex playback until a secure mount is present.
 mock_clock=1300; healthy=1; running=1; mounted=1; authfail=0; mount_options=rw,nosuid,nodev,noexec
 verify_mount() { real_verify_mount; }

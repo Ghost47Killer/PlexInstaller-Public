@@ -2,11 +2,11 @@
 
 A one-time installer for native Plex Media Server on Debian with optional NAS recovery and a host firewall. Uses the official signed Plex APT repository and does not change router, hypervisor, or network-interface configuration.
 
-**v1.5 candidate** — initial Debian installation reported working. NAS recovery and firewall acceptance remain pending.
+The command installs v1.6. At completion, look for the Plex Web address in the terminal, typically `http://<server-ip>:32400/web/`.
 
 ## Install
 
-Run this command from a normal sudo-enabled user (not a root login) on a disposable Debian VM. The script installs dependencies first and verifies the downloaded installer.
+Run this command from a normal sudo-enabled user on a disposable Debian VM running systemd. The script installs dependencies first and verifies the downloaded installer.
 
 <!-- Keep this installer command identical to docs/INSTALLATION.md. -->
 ```bash
@@ -24,14 +24,14 @@ Run this command from a normal sudo-enabled user (not a root login) on a disposa
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/a75fa390e341f762d956aa4dd4e39c330f624b85/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/a4ee8a9473db1699e60c72043b43e39d51d700b3/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' '890cab4b5a9962ca37abec691d2181922af4b4ec1876e8719a67be6fd96b6459' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' 'ed6c77d4058bb4d6129151e1d01a860eb53419f9e62efb6307d4ae4cd670b0d2' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
 
-On a new VM, the script automatically updates Debian, then installs the current public Plex release and its dependencies. If PlexInstaller is already installed, it checks installed components and offers **Update / Repair**, **Reconfigure**, **Uninstall**, **Reset Plex**, or **Exit**. Update / Repair automatically upgrades the Debian guest and Plex, then returns to the menu. Reconfigure and Reset Plex also return to the menu. Reset Plex erases the local server data without uninstalling the application or changing NAS and firewall settings. Uninstall retains local data by default. NAS configuration can be skipped. Optional firewall setup is offered at the end (default Yes). The wizard shows your SSH client and active IPv4 networks together for bulk or individual approval.
+On a new VM, setup upgrades Debian packages and installs Plex. NAS and firewall setup are optional. Rerun the command for **Update / Repair**, **Reconfigure**, **Uninstall** or **Reset Plex**. Update / Repair includes a Debian package upgrade. Uninstall retains local data by default. Reset permanently removes the local Plex library database and server settings.
 
 ## Documentation
 
@@ -43,3 +43,4 @@ On a new VM, the script automatically updates Debian, then installs the current 
 | [Maintenance](docs/MAINTENANCE.md) | Plex package updates and security recommendations. |
 | [Verification](docs/VERIFICATION.md) | Local tests and live acceptance checklist. |
 
+| [Recovery and troubleshooting](docs/RECOVERY.md) | Failed checks, interrupted setup and data protection. |

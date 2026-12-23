@@ -47,3 +47,11 @@ grep -Fq 'PlexInstaller: unapproved Plex archive or version; refusing.' "$tmp/re
 ! grep -Fq 'Unexpected attempted dpkg operation' "$tmp/result"
 [[ ! -s "$tmp/status" ]]
 echo "PASS: real APT version-2 hook blocks an unapproved Plex archive before dpkg in an isolated package database"
+
+MODE=uninstall
+write_apt_guard
+printf 'VERSION 2\n\nplexmediaserver 1.0 > - **REMOVE**\n' | "$STAGE/apt-guard"
+if printf 'VERSION 2\n\nplexmediaserver 1.0 > - **REMOVE**\nopenssh-server 1.0 > - **REMOVE**\n' | "$STAGE/apt-guard"; then
+    echo "Unexpected additional removal accepted"; exit 1
+fi
+echo 'PASS: uninstall hook limits the actual transaction to Plex removal'

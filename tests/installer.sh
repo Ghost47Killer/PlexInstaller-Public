@@ -86,7 +86,7 @@ PY
     )
     echo "PASS: single explicit Yes confirms local Plex reset; default and EOF keep data"
 
-    for scenario in fresh upgrade upgrade-removals upgrade-removals-unattended upgrade-protect-plex upgrade-foreign-origin upgrade-race-protected upgrade-race-archive upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure reset reset-cancel reset-symlink reset-custom-env uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
+    for scenario in fresh upgrade upgrade-removals upgrade-removals-unattended upgrade-protect-plex upgrade-foreign-origin upgrade-race-protected upgrade-race-archive upgrade-apt-failure upgrade-refresh-failure rollback fresh-rollback package-failure reset reset-cancel reset-symlink reset-custom-env uninstall uninstall-reset uninstall-reset-symlink uninstall-reset-mounted uninstall-reset-ancestor uninstall-reset-network uninstall-busy uninstall-foreign uninstall-dependency uninstall-apt-failure health-good repair-missing repair-payload repair-enabled repair-rollback repair-unknown repair-no-config; do
         fixture="$root/$scenario"
         mkdir -p "$fixture"
         rc=0
@@ -110,7 +110,7 @@ PY
             upgrade|upgrade-removals|upgrade-removals-unattended)
                 test "$rc" = 0
                 cmp "$fixture/original-config" "$fixture/etc/plex-nas.conf"
-                grep -qx 'VERSION=1.5' "$fixture/usr/local/sbin/plex-nas"
+                grep -qx 'VERSION=1.6' "$fixture/usr/local/sbin/plex-nas"
                 test -e "$fixture/apt-called"
                 test -e "$fixture/apt-upgraded"
                 grep -Fq '[UPDATED] plexmediaserver (1.0 -> 2.0)' "$fixture/change-report"
@@ -199,7 +199,7 @@ PY
                 test -f "$fixture/apt-removed"
                 test -n "$(find "$fixture/root/plex-nas-backups" -name plex-nas.conf -print -quit)"
                 ;;
-            uninstall-busy|uninstall-foreign|uninstall-dependency|uninstall-reset-symlink|uninstall-reset-mounted|uninstall-reset-network)
+            uninstall-busy|uninstall-foreign|uninstall-dependency|uninstall-reset-symlink|uninstall-reset-mounted|uninstall-reset-ancestor|uninstall-reset-network)
                 test "$rc" != 0
                 test -e "$fixture/package-installed"
                 test -f "$fixture/etc/plex-nas.conf"
@@ -271,6 +271,8 @@ systemctl() {
         daemon-reload) return 0;;
         show)
             case "$*" in
+                *--property=DropInPaths*) echo /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf;;
+                *--property=ExecStartPre*) echo '{ path=/usr/local/sbin/plex-nas ; argv[]=/usr/local/sbin/plex-nas check ; ignore_errors=no ; }';;
                 *--property=EnvironmentFiles*) printf '/etc/default/plexmediaserver (ignore_errors=yes)\n';;
                 *--property=Environment*) printf '"PLEX_MEDIA_SERVER_APPLICATION_SUPPORT_DIR=/var/lib/plexmediaserver/Library/Application Support"\n';;
                 *) return 1;;
@@ -326,7 +328,9 @@ apt-get() {
         [[ "$3" == -o && "$4" == "DPkg::Tools::Options::$hook::Version=2" ]] || return 105
         shift 4
         actions='unrelated-package 1.0 < 2.0 **CONFIGURE**'
-        if [[ "${*: -1}" == dist-upgrade && "$MODE" != install ]]; then
+        if [[ "$MODE" == uninstall ]]; then
+            actions='plexmediaserver 1.0 > - **REMOVE**'
+        elif [[ "${*: -1}" == dist-upgrade && "$MODE" != install ]]; then
             actions="$actions"$'\n'"plexmediaserver 1.0 < 2.0 $archive"
             if [[ "$scenario" == upgrade-removals* ]]; then actions="$actions"$'\n''obsolete-package 1.0 > - **REMOVE**'; fi
             if [[ "$scenario" == upgrade-race-protected ]]; then actions="$actions"$'\n''plexmediaserver 1.0 > - **REMOVE**'; fi
@@ -459,7 +463,9 @@ if [[ "$scenario" == uninstall* || "$scenario" == reset* ]]; then
         ln -s "$BASE/mock-nas" "$BASE$PLEX_DATA_PATH"
     fi
     plex_mountinfo() {
-        if [[ "$scenario" == uninstall-reset-mounted ]]; then
+        if [[ "$scenario" == uninstall-reset-ancestor ]]; then
+            printf '10 9 0:1 /other %s rw - ext4 /dev/test rw\n' "$BASE/var/lib"
+        elif [[ "$scenario" == uninstall-reset-mounted ]]; then
             local escaped="${BASE}${PLEX_DATA_PATH}/nested"
             escaped="${escaped// /\\040}"
             printf '10 9 0:1 / %s rw - ext4 /dev/test rw\n' "$escaped"
@@ -522,6 +528,10 @@ elif [[ "$scenario" == repair* || "$scenario" == health-good ]]; then
     grep -Fq "[PRESERVED] NAS settings (unchanged)" "$BASE/change-report"
     grep -Fq "[RESTORED]" "$BASE/change-report"
     COMMITTED=1
+    if [[ "$scenario" == repair-enabled ]]; then
+        health_check && exit 99 || [[ $? == 4 ]]
+        exit 0
+    fi
     health_check
 else
     backup_state

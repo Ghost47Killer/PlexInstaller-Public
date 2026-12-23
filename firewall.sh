@@ -832,6 +832,7 @@ boot() (
     safe_confirmed_rules || return 1
     [[ -f "$RULES" && ! -L "$RULES" ]] || { die "No confirmed firewall rules."; return 1; }
     check_other_firewall
+    firewall_rule_fingerprint "$RULES" check-ssh >/dev/null || return 1
     # On a real boot/restart (not enable --now during a locked apply), reload
     # the confirmed file atomically. Do not mistake an existing drifted table
     # for the approved persisted policy.

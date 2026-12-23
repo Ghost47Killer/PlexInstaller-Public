@@ -25,7 +25,7 @@ status_line() {
     printf '%s\n' "$2"
 }
 
-VERSION=1.5
+VERSION=1.6
 BASE=
 CONF=/etc/plex-nas.conf
 MANAGER=/usr/local/sbin/plex-nas
@@ -53,7 +53,7 @@ MOUNT_EXISTED=no MOUNT_MODE= MOUNT_OWNER=
 fail() { echo "ERROR: $*" >&2; return 1; }
 usage() {
     cat <<'USAGE'
-PlexInstaller v1.5
+PlexInstaller v1.6
   bash install.sh [--install | --upgrade | --repair | --health | --reconfigure | --uninstall | --reset] [--no-configure]
   --install       Initial installation (no older version required).
   --upgrade       Update Debian, Plex and managed files; no NAS wizard.
@@ -68,7 +68,7 @@ USAGE
 }
 
 backup_state() {
-    BACKUP=$(mktemp -d "$BASE/root/plex-nas-backups/v1.5-XXXXXXXX")
+    BACKUP=$(mktemp -d "$BASE/root/plex-nas-backups/v1.6-XXXXXXXX")
     chmod 700 "$BACKUP"
     local path unit state
     for path in "${MANAGED[@]}"; do
@@ -195,6 +195,13 @@ check_prerequisites() {
     fi
     for cmd in systemctl findmnt flock stat install mktemp; do command -v "$cmd" >/dev/null || { fail "Missing required Debian base command: $cmd"; return 1; }; done
     [[ "$(ps -p 1 -o comm=)" == systemd ]] || { fail "Run on a booted Debian systemd VM."; return 1; }
+    # Never infer a fresh install from missing credentials.
+    if [[ "$MODE" == install ]]; then
+        for path in /etc/systemd/system/plex-nas.{timer,service} /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf; do
+            [[ ! -e "$BASE$path" && ! -L "$BASE$path" ]] ||
+                { fail "Orphaned managed service $path. Restore the saved configuration before repair."; return 1; }
+        done
+    fi
     # Only these specific managed paths may be changed.
     for path in "${MANAGED[@]}"; do
         [[ ! -d "$BASE$path" || -L "$BASE$path" ]] || { fail "Unexpected directory at $path"; return 1; }
@@ -249,6 +256,25 @@ health_managed_file() {
         health_ok "$label"
     fi
 }
+startup_overrides_known() {
+    local paths path
+    local -a overrides
+    paths=$(systemctl show --property=DropInPaths --value plexmediaserver.service) || return 1
+    read -r -a overrides <<< "$paths"
+    for path in "${overrides[@]}"; do
+        [[ "$path" == /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf ]] ||
+            { [[ "$path" == "$INSTALL_GUARD" && "$GUARD_CREATED" == 1 ]] || return 1; }
+    done
+    [[ "${1:-}" == optional ]] && return 0
+    [[ " $paths " == *" /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf "* ]] || return 1
+}
+startup_guard_effective() {
+    local commands
+    startup_overrides_known || return 1
+    commands=$(systemctl show --property=ExecStartPre --value plexmediaserver.service) || return 1
+    [[ "$commands" == *'path=/usr/local/sbin/plex-nas ; argv[]=/usr/local/sbin/plex-nas check ; ignore_errors=no ;'* ]]
+}
+
 health_check() {
     HEALTH_MISSING=0 HEALTH_BLOCKED=0
     local pkg path repo expected actual enabled key_dir mount_contents
@@ -301,6 +327,14 @@ health_check() {
     health_managed_file /etc/systemd/system/plex-nas.service 'ExecStart=/usr/local/sbin/plex-nas recover' "Recovery service"
     health_managed_file /etc/systemd/system/plex-nas.timer 'Unit=plex-nas.service' "Recovery timer"
     health_managed_file /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf 'ExecStartPre=+/usr/local/sbin/plex-nas check' "Plex startup protection"
+    local gate=/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf
+    if package_installed && ! startup_overrides_known optional; then
+        health_blocked "Unrecognized Plex startup overrides"
+    fi
+    if [[ -f "$BASE$gate" ]]; then
+        if ! cmp -s "$BASE$gate" "$STAGE/dropin"; then health_blocked "Unrecognized startup protection"
+        elif package_installed && ! startup_guard_effective; then health_blocked "Startup gate ineffective or overridden"; fi
+    fi
     if [[ -L "$BASE/mnt" || -L "$BASE/mnt/Plex" || ( -e "$BASE/mnt/Plex" && ! -d "$BASE/mnt/Plex" ) ]]; then
         health_blocked "Unexpected mount directory"
     elif awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; then
@@ -308,12 +342,13 @@ health_check() {
     elif findmnt -n -M /mnt/Plex >/dev/null 2>&1; then
         expected=$(awk -F= '$1=="NAS_IP"{ip=substr($0,index($0,"=")+1)} $1=="NAS_SHARE"{share=substr($0,index($0,"=")+1)} END{if(ip!=""&&share!="")print "//"ip"/"share}' "$BASE$CONF" 2>/dev/null || true)
         actual=$(findmnt -n -M /mnt/Plex -t cifs -o SOURCE 2>/dev/null || true)
-        if [[ -n "$expected" && "$actual" == "$expected" ]]; then health_ok "NAS share mounted"
-        else health_blocked "Unexpected mount at /mnt/Plex"; fi
+        if [[ -n "$expected" && "$actual" == "$expected" ]] && bash "$STAGE/manager" inspect-mount; then health_ok "CIFS flags and Plex read access verified"
+        else health_blocked "Unexpected, unsafe or unreadable mount at /mnt/Plex"; fi
     elif [[ ! -d "$BASE/mnt/Plex" ]]; then health_missing "NAS mount directory"
     elif ! mount_contents=$(find "$BASE/mnt/Plex" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null); then health_blocked "Cannot inspect the unmounted NAS directory"
     elif [[ -n "$mount_contents" ]]; then health_blocked "Unmounted NAS directory contains local files"
-    else health_ok "NAS mount directory is ready (not mounted)"; fi
+    elif grep -qx ENABLED=yes "$BASE$CONF"; then health_missing "Configured NAS unavailable (not mounted)"
+    else health_ok "NAS disabled (not mounted)"; fi
     if [[ -f "$BASE$CONF" && ! -L "$BASE$CONF" ]]; then
         enabled=$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")
         if [[ "$enabled" == yes ]]; then
@@ -375,6 +410,7 @@ verify_plex_candidate() {
 # lock, without changing the system's package preferences or existing hooks.
 write_apt_guard() {
     local protect_ssh=no
+    printf "%s\n" "$MODE" > "$STAGE/apt-mode"
     if [[ -n "${SSH_CONNECTION:-}" ]] || dependency_present openssh-server; then protect_ssh=yes; fi
     printf '%s\n%s\n%s\n' "${PLEX_APPROVED_VERSION:-}" "${PLEX_APPROVED_DIGEST:-}" "$protect_ssh" > "$STAGE/apt-approved"
     cat > "$STAGE/apt-guard" <<'APT_GUARD'
@@ -382,6 +418,7 @@ write_apt_guard() {
 set -euo pipefail
 mapfile -t approved < "$(dirname "$0")/apt-approved"
 [[ "${#approved[@]}" == 3 ]] || exit 1
+IFS= read -r mode < "$(dirname "$0")/apt-mode"
 IFS= read -r header
 [[ "$header" == 'VERSION 2' ]] || { echo "PlexInstaller: unknown APT hook protocol; aborting." >&2; exit 1; }
 separator=no
@@ -396,6 +433,11 @@ while IFS= read -r line || [[ -n "$line" ]]; do
        ( "$direction" == '<' || "$direction" == '>' || "$direction" == '=' ) ]] ||
        { echo "PlexInstaller: malformed APT action; aborting." >&2; exit 1; }
     package="${package%%:*}"
+    if [[ "$mode" == uninstall ]]; then
+        [[ "$action" == '**REMOVE**' && "$package" == plexmediaserver ]] ||
+            { echo "Unapproved uninstall action for $package" >&2; exit 1; }
+        continue
+    fi
     case "$action" in
         '**REMOVE**'|'**PURGE**')
             if [[ "$package" == plexmediaserver || ( "$package" == openssh-server && "${approved[2]}" == yes ) ]]; then
@@ -501,7 +543,7 @@ stage_payload() {
 
 set -u
 umask 077
-VERSION=1.5
+VERSION=1.6
 
 CONF="/etc/plex-nas.conf"
 MOUNT="/mnt/Plex"
@@ -1525,6 +1567,9 @@ case "${1:-help}" in
         echo "$VERSION"
         ;;
 
+    inspect-mount)
+        load_config && [ "$ENABLED" = yes ] && validate_config && verify_mount || exit 1
+        ;;
     validate-config)
         load_config || exit 1
         if [ "$ENABLED" = yes ]; then validate_config || exit 1; fi
@@ -1954,6 +1999,7 @@ apply_managed() {
     publish_file "$STAGE/timer" /etc/systemd/system/plex-nas.timer 644
     publish_file "$STAGE/dropin" /etc/systemd/system/plexmediaserver.service.d/plex-nas.conf 644
     systemctl daemon-reload
+    startup_guard_effective || { fail "Startup gate ineffective or overridden."; return 1; }
     systemctl disable plexmediaserver.service
     bash "$BASE$MANAGER" validate-config
     # Ensure systemd can load the new definitions, without starting recovery.
@@ -1972,6 +2018,7 @@ apply_managed() {
         systemctl daemon-reload
         GUARD_CREATED=0
     fi
+    startup_guard_effective || { fail "Startup protection changed."; return 1; }
     if [[ "$MODE" == repair ]]; then
         rm -f -- "$BASE/run/plex-nas/state"
         if [[ "$(awk -F= '$1=="ENABLED"{v=$2} END{print v}' "$BASE$CONF")" == yes ]]; then
@@ -2102,6 +2149,7 @@ plex_support_path_is_default() {
 }
 safe_plex_data_reset() {
     local data="$BASE$PLEX_DATA_PATH" path fstype mounted escaped environment
+    [[ "$PLEX_DATA_PATH" == '/var/lib/plexmediaserver/Library/Application Support/Plex Media Server' ]] || return 1
     for path in /var /var/lib /var/lib/plexmediaserver /var/lib/plexmediaserver/Library '/var/lib/plexmediaserver/Library/Application Support' "$PLEX_DATA_PATH"; do
         [[ ! -L "$BASE$path" && ( ! -e "$BASE$path" || -d "$BASE$path" ) ]] ||
             { fail "Unexpected or symlinked Plex data path; refusing to delete it."; return 1; }
@@ -2116,13 +2164,17 @@ safe_plex_data_reset() {
     case "$fstype" in ext2|ext3|ext4|xfs|btrfs|zfs|f2fs|overlay) ;;
         *) fail "Plex data is not on a recognized local filesystem ($fstype); no data deleted."; return 1;;
     esac
-    # /proc/self/mountinfo encodes spaces and backslashes. Refuse mounts at or
-    # below the data directory, including same-filesystem bind mounts.
+    # Reject mounts above, at or below the data path, including same-device binds.
     escaped="${data//\\/\\134}"; escaped="${escaped// /\\040}"
     escaped="${escaped//$'\t'/\\011}"; escaped="${escaped//$'\n'/\\012}"
     local mounts
     mounts=$(plex_mountinfo) || { fail "Could not inspect mount table; no data deleted."; return 1; }
+    [[ -n "$mounts" ]] || return 1
     while IFS=' ' read -r _ _ _ _ mounted _; do
+        [[ "$mounted" == /* ]] || return 1
+        if [[ "$mounted" != / && "$escaped" == "$mounted/"* ]]; then
+            fail "Mounted ancestor of Plex data; refusing deletion."; return 1
+        fi
         if [[ "$mounted" == "$escaped" || "$mounted" == "$escaped/"* ]]; then
             fail "A filesystem is mounted at or inside Plex data; refusing to delete it."; return 1
         fi
@@ -2175,6 +2227,7 @@ reset_managed_plex() {
 
 uninstall_managed() {
     local unit expected= actual plan path source_file key_file ref_rc=0 data_rc=0
+    if [[ -z "$STAGE" ]]; then STAGE=$(mktemp -d "$BASE/tmp/plex-installer.XXXXXXXX") || return 1; fi
     if (( REMOVE_PLEX_DATA )); then safe_plex_data_reset || return 1; fi
     # No automatic removal of an unrelated or manually maintained mount.
     if awk '$1 !~ /^#/ && $2=="/mnt/Plex" { found=1 } END{exit !found}' "$BASE/etc/fstab"; then
@@ -2206,7 +2259,7 @@ uninstall_managed() {
     # files intact if removal fails; do not restart Plex on an unmounted NAS.
     COMMITTED=1
     if package_installed; then
-        if ! apt-get -y -o APT::Get::AutomaticRemove=false remove plexmediaserver || package_installed; then
+        if ! guarded_apt -y -o APT::Get::AutomaticRemove=false remove plexmediaserver || package_installed; then
             fail "Plex removal did not complete. Services remain stopped; managed files and backup retained. Retry after reviewing APT."; return 1
         fi
     fi
@@ -2305,6 +2358,9 @@ main() {
     flock -n 9 || { fail "Another installer or recovery operation is active. Retry shortly."; return 1; }
     if [[ "$MODE" == auto ]]; then
         if [[ -f "$CONF" && -f "$MANAGER" ]]; then MODE=upgrade
+        elif [[ -f "$CONF" && ! -L "$CONF" && ! -e "$MANAGER" && ! -L "$MANAGER" ]]; then
+            echo "Manager missing. Checking saved configuration for safe repair."
+            MODE=repair
         elif [[ ! -e "$CONF" && ! -e "$MANAGER" ]]; then
             if package_installed; then fail "Plex exists without the managed installer. Review it, then explicitly use --install to configure storage."; return 1; fi
             MODE=install
