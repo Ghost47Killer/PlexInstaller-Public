@@ -2,7 +2,7 @@
 
 A one-time installer for native Plex Media Server on Debian with optional NAS recovery and a host firewall. Uses the official signed Plex APT repository and does not change router, hypervisor, or network-interface configuration.
 
-The command below installs the pinned build. Candidate changes require separate distribution approval.
+The command installs v1.6. At completion, look for the Plex Web address in the terminal, typically `http://<server-ip>:32400/web/`.
 
 ## Install
 
@@ -24,9 +24,9 @@ Run this command from a normal sudo-enabled user on a disposable Debian VM runni
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
-    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/a75fa390e341f762d956aa4dd4e39c330f624b85/install-online.sh \
+    https://raw.githubusercontent.com/Ghost47Killer/PlexInstaller-Public/a4ee8a9473db1699e60c72043b43e39d51d700b3/install-online.sh \
     -o "$work/install-online.sh"
-  printf '%s  %s\n' '890cab4b5a9962ca37abec691d2181922af4b4ec1876e8719a67be6fd96b6459' "$work/install-online.sh" | sha256sum -c -
+  printf '%s  %s\n' 'ed6c77d4058bb4d6129151e1d01a860eb53419f9e62efb6307d4ae4cd670b0d2' "$work/install-online.sh" | sha256sum -c -
   sudo env "SSH_CONNECTION=${SSH_CONNECTION:-}" bash "$work/install-online.sh"
 )
 ```
