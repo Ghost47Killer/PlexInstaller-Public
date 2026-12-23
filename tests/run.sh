@@ -25,3 +25,24 @@ for file in install.sh firewall.sh install-online.sh; do
     [[ "$dumb" == *'[UPDATED] changed'* && "$dumb" != *$'\033'* ]]
 done
 echo 'PASS: status colors, redirected output, NO_COLOR and dumb terminals'
+
+(
+    source ./install.sh
+    paths=/etc/systemd/system/plexmediaserver.service.d/plex-nas.conf
+    pre='{ path=/usr/local/sbin/plex-nas ; argv[]=/usr/local/sbin/plex-nas check ; ignore_errors=no ; }'
+    systemctl() {
+        case "$*" in
+            *DropInPaths*) echo "$fixture_paths";;
+            *ExecStartPre*) echo "$pre";;
+            *) return 1;;
+        esac
+    }
+    fixture_paths=$paths
+    startup_guard_effective
+    fixture_paths="$paths /etc/systemd/system/plexmediaserver.service.d/override.conf"
+    if startup_guard_effective; then exit 1; fi
+    fixture_paths=$paths
+    pre=
+    if startup_guard_effective; then exit 1; fi
+)
+echo 'PASS: missing effective gate and unexpected systemd overrides refused'

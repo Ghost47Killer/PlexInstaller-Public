@@ -549,6 +549,10 @@ MOCK
         expect_rc 1 "$root/manager" apply <<< y
     )
     unchanged
+    sed -i 's/policy drop/policy accept/' "$root/etc/firewall.nft"
+    expect_rc 1 "$root/manager" boot
+    cmp "$root/live" "$root/original-rules"
+    reset_fixture
     echo "PASS: abrupt commit death recovers by timed helper and on reboot; advanced edits retained and simultaneous changes refused"
     # Repair uses last confirmed rules, not manually edited/unapplied allowlist.
     reset_fixture
